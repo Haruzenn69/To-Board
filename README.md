@@ -1,21 +1,32 @@
-# To-Board
+# To Board
 
 Turn a phone into a multitouch trackpad + laptop keyboard for your desktop.
 
 - **Linux (daemon `native/main.c`)**: libei (Wayland portal) → uinput
   (`/dev/uinput`, raw multitouch) → XTest (X11).
-- **Windows (daemon `native/win_helper.c`)**: injects via `SendInput`.
-  No virtual-touchpad API exists, so the app uses its synthetic-gesture mode
-  (`backend=win32`); gesture interpretation happens on the phone.
+- **Windows (daemon `native/win_helper.c`)**:
+  - **Windows 11**: a user-mode synthetic *Precision Touchpad*
+    (`CreateSyntheticPointerDevice2` + `InjectSyntheticPointerInput`) feeds raw
+    contacts into the real Windows touchpad stack, so scrolling, pinch-zoom,
+    taps, drags and 3/4-finger gestures are handled natively. No driver and no
+    code-signing certificate are required (`backend=win32-touchpad`).
+  - **Windows 10 and older**: falls back to `SendInput` synthetic gestures
+    (`backend=win32`); gesture interpretation happens on the phone.
 
 ## Building the Windows daemon
 
 Requires MinGW-w64 gcc (tested against MSYS2's
-`mingw-w64-x86_64-gcc`):
+`mingw-w64-x86_64-gcc`). If you don't have a toolchain, WinLibs installs
+portably without admin rights:
 
 ```bat
+winget install BrechtSanders.WinLibs.POSIX.UCRT
 native\build_windows.bat
 ```
+
+If gcc is not on `PATH` yet (fresh install), point the build at its full path
+under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin\`
+with `set CC=<that path>\gcc.exe`.
 
 ## Windows one-stop setup (`native\setup.bat`)
 

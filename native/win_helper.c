@@ -21,24 +21,40 @@
  *   quit
  *
  * Output:
- *   state ready backend=win32
+ *   state ready backend=win32-touchpad   (Windows 11 native precision pad)
+ *   state ready backend=win32            (SendInput synthetic fallback)
  *   err <message>
  *   pong
  *
- * Injects input with SendInput. Windows has no public virtual-touchpad API
- * like uinput, so there is no raw-touch 't' frame mode: gesture interpretation
- * happens in the Flutter app (synthetic commands), exactly the non-uinput
- * path. Implementation notes:
+ * Two injection backends:
+ *
+ *   1. win32-touchpad (Windows 11): a user-mode synthetic Precision Touchpad
+ *      via CreateSyntheticPointerDevice2(PT_TOUCHPAD) + InjectSyntheticPointerInput.
+ *      The raw 't <n> <id>:<x>,<y>' frames are forwarded into the real Windows
+ *      touchpad stack, so scrolling, pinch-zoom, taps, drags and 3/4-finger
+ *      gestures are interpreted by the OS exactly like a hardware touchpad.
+ *      This needs NO driver and NO code-signing certificate.
+ *
+ *   2. win32 (fallback, any Windows): SendInput synthetic commands. The 't'
+ *      frame mode is unavailable here, so gesture interpretation happens in
+ *      the Flutter app (m/b/c/s/d/k/ch commands), exactly the non-uinput path.
+ *
+ * Implementation notes:
  *   - evdev key codes are mapped to Windows virtual keys (they coincide with
  *     PS/2 set-1 scan codes in the main letter/number block, but explicit VK
  *     mapping is used for the rest).
  *   - scroll is emitted as wheel notches (WHEEL_DELTA = 120) per 20 px.
- *   - a client that disconnects while holding buttons/keys gets everything
- *     released by release_all() so nothing stays stuck.
+ *   - a client that disconnects while holding buttons/keys/touches gets
+ *     everything released by release_all() so nothing stays stuck.
  */
 
 #define WIN32_LEAN_AND_MEAN
-#define _WIN32_WINNT 0x0601
+/* Raise the SDK target so POINTER_INFO / POINTER_TYPE_INFO and the pointer
+ * injection declarations are visible. The new touchpad entry points are still
+ * loaded dynamically, so the helper keeps running (SendInput fallback) on
+ * older Windows builds where they are absent. */
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -133,6 +149,291 @@ dlog(const char *fmt, ...)
     (void)vfprintf(stderr, fmt, ap);
     (void)fprintf(stderr, "\n");
     va_end(ap);
+}
+
+/* ------------------------------------------- precision touchpad injection */
+
+/*
+ * Windows 11 exposes a user-mode synthetic Precision Touchpad:
+ *
+ *   CreateSyntheticPointerDevice2(&params)          // pointerType = PT_TOUCHPAD
+ *   InjectSyntheticPointerInput(device, contacts, n)
+ *
+ * Feeding raw contact frames into that device makes the OS run the same
+ * touchpad stack a laptop uses (cursor, two-finger scroll, pinch-zoom,
+ * tap-to-click, three/four-finger gestures) -- with no kernel driver and no
+ * code-signing certificate. Both entry points are resolved dynamically so the
+ * helper still builds and runs on Windows 10 and older, where it simply falls
+ * back to the SendInput backend (backend=win32).
+ */
+
+#define TP_MAX_CONTACTS 5
+#define TP_PT_TOUCHPAD 5          /* POINTER_INPUT_TYPE PT_TOUCHPAD */
+#define TP_SDCO_PHYSICAL_SIZE 0x1 /* SYNTHETIC_DEVICE_CREATION_OPTIONS */
+#define TP_WIDTH_HIMETRIC 10000   /* 100 mm, in 1/100 mm (himetric) units */
+#define TP_HEIGHT_HIMETRIC 6000   /* 60 mm */
+
+/* SYNTHETIC_DEVICE_CREATION_PARAMS, reproduced here because MinGW headers do
+ * not ship the CreateSyntheticPointerDevice2 declaration yet. Field order and
+ * types match the Windows ABI exactly. */
+typedef struct {
+    POINTER_INPUT_TYPE pointerType;
+    ULONG maxCount;
+    POINTER_FEEDBACK_MODE feedbackMode;
+    HMONITOR hMonitor;
+    ULONG deviceWidth;
+    ULONG deviceHeight;
+    ULONG options;
+} TpDeviceParams;
+
+typedef void *(WINAPI *TpCreateFn)(const TpDeviceParams *);
+typedef BOOL(WINAPI *TpInjectFn)(void *, const POINTER_TYPE_INFO *, UINT32);
+typedef void(WINAPI *TpDestroyFn)(void *);
+
+static void *tp_device = NULL;
+static TpInjectFn tp_inject = NULL;
+static TpDestroyFn tp_destroy = NULL;
+
+/* Contacts currently down. Windows requires the injected pointerId to be a
+ * slot index in [0, maxCount); the phone's pointer ids can be arbitrary and
+ * keep growing (0,1,...,7,...), so map each client id to a stable slot and
+ * report the slot as pointerId. -1 means the slot is free. */
+static int tp_slot_client[TP_MAX_CONTACTS];
+static LONG tp_slot_x[TP_MAX_CONTACTS];
+static LONG tp_slot_y[TP_MAX_CONTACTS];
+static int tp_nactive = 0;
+
+/* Log injection failures once per outage instead of silently dropping input.
+ * A common cause is an out-of-range pointerId (hence slot mapping above). */
+static bool tp_fail_logged = false;
+static bool tp_ok_logged = false;
+
+/* Injected frames must carry a strictly increasing dwTime, and it must track
+ * real elapsed time: a tiny increment (e.g. +1 per frame) is accepted but the
+ * touchpad stack then discards the motion, so the cursor never moves. Use the
+ * system tick (still forcing an increase when two calls land in one ms). */
+static DWORD tp_time = 0;
+
+static DWORD
+tp_next_time(void)
+{
+    DWORD now = GetTickCount();
+    if (now <= tp_time)
+        now = tp_time + 1;
+    tp_time = now;
+    return now;
+}
+
+static void
+tp_clear_slots(void)
+{
+    for (int s = 0; s < TP_MAX_CONTACTS; s++) {
+        tp_slot_client[s] = -1;
+        tp_slot_x[s] = 0;
+        tp_slot_y[s] = 0;
+    }
+    tp_nactive = 0;
+}
+
+static void
+tp_inject_log(const POINTER_TYPE_INFO *info, UINT32 count)
+{
+    if (tp_inject(tp_device, info, count)) {
+        if (!tp_ok_logged) {
+            dlog("touchpad: first injection ok (count=%lu)",
+                 (unsigned long)count);
+            tp_ok_logged = true;
+        }
+        if (tp_fail_logged) {
+            dlog("touchpad: injection recovered");
+            tp_fail_logged = false;
+        }
+        return;
+    }
+    if (!tp_fail_logged) {
+        dlog("touchpad: InjectSyntheticPointerInput failed (%lu), count=%lu",
+             (unsigned long)GetLastError(), (unsigned long)count);
+        tp_fail_logged = true;
+    }
+}
+
+static bool
+tp_init(void)
+{
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    if (user32 == NULL)
+        user32 = LoadLibraryA("user32.dll");
+    if (user32 == NULL)
+        return false;
+
+    /* Windows 11 exports this by name (unlike some ordinal-only User32 APIs).
+     * If it is missing we are on Windows 10 or older: fall back to SendInput. */
+    TpCreateFn create = (TpCreateFn)(void *)GetProcAddress(
+        user32, "CreateSyntheticPointerDevice2");
+    tp_inject = (TpInjectFn)(void *)GetProcAddress(
+        user32, "InjectSyntheticPointerInput");
+    tp_destroy = (TpDestroyFn)(void *)GetProcAddress(
+        user32, "DestroySyntheticPointerDevice");
+    if (create == NULL || tp_inject == NULL)
+        return false;
+
+    TpDeviceParams p;
+    memset(&p, 0, sizeof p);
+    p.pointerType = TP_PT_TOUCHPAD;
+    p.maxCount = TP_MAX_CONTACTS;
+    p.feedbackMode = POINTER_FEEDBACK_NONE;
+    p.hMonitor = NULL;
+    p.deviceWidth = TP_WIDTH_HIMETRIC;
+    p.deviceHeight = TP_HEIGHT_HIMETRIC;
+    p.options = TP_SDCO_PHYSICAL_SIZE;
+    tp_device = create(&p);
+    if (tp_device == NULL) {
+        dlog("touchpad: CreateSyntheticPointerDevice2 failed (%lu)",
+             (unsigned long)GetLastError());
+        return false;
+    }
+    tp_clear_slots();
+    dlog("touchpad: synthetic precision touchpad ready");
+    return true;
+}
+
+static void
+tp_release_all(void)
+{
+    if (tp_nactive == 0)
+        return;
+    if (tp_device != NULL && tp_inject != NULL) {
+        POINTER_TYPE_INFO up[TP_MAX_CONTACTS];
+        memset(up, 0, sizeof up);
+        DWORD t = tp_next_time();
+        int k = 0;
+        for (int slot = 0; slot < TP_MAX_CONTACTS; slot++) {
+            if (tp_slot_client[slot] < 0)
+                continue;
+            up[k].type = TP_PT_TOUCHPAD;
+            up[k].touchInfo.pointerInfo.pointerId = (UINT32)slot;
+            /* Touchpads signal "no longer in contact" by clearing INRANGE/
+             * INCONTACT while keeping CONFIDENCE (see the SDK injection
+             * sample); POINTER_FLAG_UP is the touch/pen convention. */
+            up[k].touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_CONFIDENCE;
+            up[k].touchInfo.pointerInfo.ptHimetricLocation.x = tp_slot_x[slot];
+            up[k].touchInfo.pointerInfo.ptHimetricLocation.y = tp_slot_y[slot];
+            up[k].touchInfo.pointerInfo.dwTime = t;
+            k++;
+        }
+        if (k > 0)
+            tp_inject_log(up, (UINT32)k);
+    }
+    tp_clear_slots();
+}
+
+/* Apply one complete touch-state frame (`t <n> <id>:<x>,<y> ...`, x/y in
+ * 0..1). State-based, so a frame lost on a lossy transport self-heals on the
+ * next one. Contacts no longer present are lifted before the new frame is
+ * pushed, matching how the uinput backend tracks slots. */
+static void
+tp_frame(const int *ids, const double *xs, const double *ys, int n)
+{
+    if (tp_device == NULL || tp_inject == NULL)
+        return;
+
+    if (n > TP_MAX_CONTACTS)
+        n = TP_MAX_CONTACTS;
+
+    /* Lift contacts that are no longer in the frame (reporting their slot). */
+    int nups = 0;
+    POINTER_TYPE_INFO up[TP_MAX_CONTACTS];
+    memset(up, 0, sizeof up);
+    DWORD tup = tp_next_time();
+    for (int slot = 0; slot < TP_MAX_CONTACTS; slot++) {
+        if (tp_slot_client[slot] < 0)
+            continue;
+        bool present = false;
+        for (int i = 0; i < n; i++)
+            if (ids[i] == tp_slot_client[slot]) {
+                present = true;
+                break;
+            }
+        if (present)
+            continue;
+        up[nups].type = TP_PT_TOUCHPAD;
+        up[nups].touchInfo.pointerInfo.pointerId = (UINT32)slot;
+        /* Clear INRANGE/INCONTACT but keep CONFIDENCE to lift (touchpad
+         * convention from the SDK sample), not POINTER_FLAG_UP. */
+        up[nups].touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_CONFIDENCE;
+        up[nups].touchInfo.pointerInfo.ptHimetricLocation.x = tp_slot_x[slot];
+        up[nups].touchInfo.pointerInfo.ptHimetricLocation.y = tp_slot_y[slot];
+        up[nups].touchInfo.pointerInfo.dwTime = tup;
+        nups++;
+        tp_slot_client[slot] = -1;
+    }
+    if (nups > 0)
+        tp_inject_log(up, (UINT32)nups);
+
+    /* Push all current contacts (existing + new) with stable slot ids. */
+    if (n > 0) {
+        POINTER_TYPE_INFO down[TP_MAX_CONTACTS];
+        memset(down, 0, sizeof down);
+        DWORD tdown = tp_next_time();
+        int ndown = 0;
+        for (int i = 0; i < n; i++) {
+            int slot = -1;
+            for (int s = 0; s < TP_MAX_CONTACTS; s++)
+                if (tp_slot_client[s] == ids[i]) {
+                    slot = s;
+                    break;
+                }
+            if (slot < 0) {
+                for (int s = 0; s < TP_MAX_CONTACTS; s++)
+                    if (tp_slot_client[s] < 0) {
+                        slot = s;
+                        tp_slot_client[s] = ids[i];
+                        break;
+                    }
+            }
+            if (slot < 0)
+                continue; /* no free slot: drop the extra contact */
+
+            LONG hx = (LONG)(xs[i] * TP_WIDTH_HIMETRIC);
+            LONG hy = (LONG)(ys[i] * TP_HEIGHT_HIMETRIC);
+            if (hx < 0)
+                hx = 0;
+            if (hx > TP_WIDTH_HIMETRIC)
+                hx = TP_WIDTH_HIMETRIC;
+            if (hy < 0)
+                hy = 0;
+            if (hy > TP_HEIGHT_HIMETRIC)
+                hy = TP_HEIGHT_HIMETRIC;
+            tp_slot_x[slot] = hx;
+            tp_slot_y[slot] = hy;
+
+            down[ndown].type = TP_PT_TOUCHPAD;
+            down[ndown].touchInfo.pointerInfo.pointerId = (UINT32)slot;
+            down[ndown].touchInfo.pointerInfo.pointerFlags =
+                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
+                POINTER_FLAG_CONFIDENCE;
+            down[ndown].touchInfo.pointerInfo.ptHimetricLocation.x = hx;
+            down[ndown].touchInfo.pointerInfo.ptHimetricLocation.y = hy;
+            down[ndown].touchInfo.pointerInfo.dwTime = tdown;
+            ndown++;
+        }
+        if (ndown > 0)
+            tp_inject_log(down, (UINT32)ndown);
+    }
+
+    tp_nactive = 0;
+    for (int slot = 0; slot < TP_MAX_CONTACTS; slot++)
+        if (tp_slot_client[slot] >= 0)
+            tp_nactive++;
+}
+
+static void
+tp_shutdown(void)
+{
+    tp_release_all();
+    if (tp_device != NULL && tp_destroy != NULL)
+        tp_destroy(tp_device);
+    tp_device = NULL;
 }
 
 /* ------------------------------------------------------------- input */
@@ -490,6 +791,7 @@ release_all(void)
     nheld_keys = 0;
 
     do_scroll_stop();
+    tp_release_all();
 }
 
 /* Safety net for lossy transports (adb reverse, flaky WiFi): if the socket
@@ -596,11 +898,51 @@ handle_line(char *line)
         do_chord(line + 3);
         return;
     }
-    /* `t <n> ...` raw touch frames need a virtual touchpad device (uinput);
-     * Windows has no public equivalent, so the app's raw-touch mode is off
-     * (backend=win32) and frames are never sent. Reject just in case. */
+    /* `t <n> <id>:<x>,<y> ...` raw touch frame (x/y in 0..1). Only valid when
+     * the synthetic precision touchpad device was created; the Flutter app
+     * only streams frames after hearing backend=win32-touchpad. */
     if (strncmp(line, "t ", 2) == 0) {
-        reply("err not-ready");
+        if (tp_device == NULL) {
+            reply("err not-ready");
+            return;
+        }
+        char *p = line + 2;
+        long n = strtol(p, &p, 10);
+        if (n < 0 || n > TP_MAX_CONTACTS) {
+            reply("err bad-args");
+            return;
+        }
+        int ids[TP_MAX_CONTACTS];
+        double xs[TP_MAX_CONTACTS], ys[TP_MAX_CONTACTS];
+        int got = 0;
+        while (got < n) {
+            while (*p == ' ' || *p == ';' || *p == '\t')
+                p++;
+            if (*p == '\0')
+                break;
+            long id = strtol(p, &p, 10);
+            if (*p != ':') {
+                reply("err bad-args");
+                return;
+            }
+            p++;
+            double x = strtod(p, &p);
+            if (*p != ',') {
+                reply("err bad-args");
+                return;
+            }
+            p++;
+            double y = strtod(p, &p);
+            if (x < 0 || x > 1 || y < 0 || y > 1) {
+                reply("err bad-args");
+                return;
+            }
+            ids[got] = (int)id;
+            xs[got] = x;
+            ys[got] = y;
+            got++;
+        }
+        tp_frame(ids, xs, ys, got);
         return;
     }
     reply("err unknown-command");
@@ -673,10 +1015,19 @@ main(int argc, char **argv)
                 host, port);
     }
 
+    /* Prefer the native Windows 11 precision touchpad; otherwise the app uses
+     * the SendInput synthetic backend. Created once and reused across
+     * reconnects so the device stays stable. */
+    const bool have_tp = tp_init();
+    const char *backend = have_tp ? "win32-touchpad" : "win32";
+    if (!have_tp)
+        fprintf(stderr, "note: synthetic precision touchpad unavailable; "
+                        "using SendInput backend (backend=win32)\n");
+
     if (listen_sock == INVALID_SOCKET) {
         /* Local helper: raw stdin/stdout. SendInput is always available, so
          * announce ready straight away. */
-        reply("state ready backend=win32");
+        reply("state ready backend=%s", backend);
         serve();
         reply("state lost stdin-closed");
     } else {
@@ -695,7 +1046,7 @@ main(int argc, char **argv)
             int rcvtimeo = 100;
             setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcvtimeo,
                        sizeof rcvtimeo);
-            reply("state ready backend=win32");
+            reply("state ready backend=%s", backend);
             serve();
             closesocket(cs);
             use_sock = false;
@@ -703,5 +1054,6 @@ main(int argc, char **argv)
         }
         closesocket(listen_sock);
     }
+    tp_shutdown();
     return 0;
 }

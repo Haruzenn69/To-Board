@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'touchpad_engine.dart';
 import 'touchpad_settings.dart';
@@ -59,9 +59,10 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
   /// Settings applied to synthetic gestures (cursor/scroll/multi-finger).
   TouchpadSettings get _settings => widget.settings;
 
-  /// When the daemon reports backend=uinput it is a native multitouch
-  /// touchpad: libinput does ALL gesture interpretation, so we just stream
-  /// raw touch states and let the compositor behave as with a real pad.
+  /// When the daemon reports a native multitouch backend (uinput on Linux, or
+  /// the Windows 11 synthetic precision touchpad) the OS does ALL gesture
+  /// interpretation, so we just stream raw touch states and let it behave as
+  /// with a real pad.
   bool get _raw => widget.engine.wantsRawTouch;
 
   @override
@@ -73,10 +74,10 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
     _flushTimer = Timer.periodic(_flushInterval, (_) => _flushPending());
   }
 
-  /// Raw uinput touchpad: libinput interprets cursor, scroll, taps, drags and
-/// gestures from the touch frames alone — exactly like a hardware touchpad
-/// (the compositor's tap-to-click is on). We never synthesize buttons or REL
-/// motion here.
+  /// Raw native touchpad: the OS (libinput, or Windows' precision touchpad
+  /// stack) interprets cursor, scroll, taps, drags and gestures from the touch
+  /// frames alone — exactly like a hardware touchpad. We never synthesize
+  /// buttons or relative motion here.
   void _flushPending() {
     if (!_raw && _pendingMotion != Offset.zero) {
       widget.engine.moveBy(_pendingMotion.dx, _pendingMotion.dy);
@@ -154,9 +155,13 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
         _frameTimer = null;
         return;
       }
+      // A finger held perfectly still emits no move events, so only treat a
+      // very long silence as a lost PointerUp/Cancel. Keeping this well above
+      // a normal hold lets the native touchpad do press-and-hold drags and
+      // two-finger scrolls where one finger rests before the other arrives.
       if (_lastActivity != null &&
           DateTime.now().difference(_lastActivity!) >
-              const Duration(milliseconds: 300)) {
+              const Duration(seconds: 2)) {
         _pointers.clear();
         widget.engine.sendLine('t 0');
         _frameTimer?.cancel();
@@ -226,11 +231,12 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
 
   void _onDown(PointerDownEvent e) {
     final now = DateTime.now();
-    // Heal a stuck pointer if no event arrived for a while (e.g. a lost
-    // PointerUp/Cancel from a previous gesture).
+    // Heal a stuck pointer if no event arrived for a long while (e.g. a lost
+    // PointerUp/Cancel from a previous gesture). Kept generous so a finger
+    // resting before a second one lands still counts as the same gesture.
     if (_pointers.isNotEmpty &&
         _lastActivity != null &&
-        now.difference(_lastActivity!) > const Duration(milliseconds: 250)) {
+        now.difference(_lastActivity!) > const Duration(seconds: 2)) {
       _log('heal-stale pointers=${_pointers.length}');
       _pointers.clear();
     }

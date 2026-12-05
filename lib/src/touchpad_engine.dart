@@ -128,15 +128,9 @@ class _LocalProcessTransport implements InputTransport {
   }
 
   void _onLine(String line) {
-    if (line.startsWith('state ')) {
-      final rest = line.substring(6);
-      if (rest == 'connecting') {
-        _emit(EnginePhase.starting);
-      } else if (rest.startsWith('ready ')) {
-        _emit(EnginePhase.ready, backend: _parseBackend(rest));
-      } else if (rest.startsWith('lost ')) {
-        _emit(EnginePhase.lost, message: rest.substring(5));
-      }
+    final state = _parseStateLine(line);
+    if (state != null) {
+      _emit(state.phase, backend: state.backend, message: state.message);
     }
   }
 
@@ -234,16 +228,10 @@ class _SocketTransport implements InputTransport {
     }
   }
 
-void _onLine(String line) {
-    if (line.startsWith('state ')) {
-      final rest = line.substring(6);
-      if (rest == 'connecting') {
-        _emit(EnginePhase.starting);
-      } else if (rest.startsWith('ready ')) {
-        _emit(EnginePhase.ready, backend: _parseBackend(rest));
-      } else if (rest.startsWith('lost ')) {
-        _emit(EnginePhase.lost, message: rest.substring(5));
-      }
+  void _onLine(String line) {
+    final state = _parseStateLine(line);
+    if (state != null) {
+      _emit(state.phase, backend: state.backend, message: state.message);
     }
   }
 
@@ -260,7 +248,9 @@ void _onLine(String line) {
     try {
       s.write(line);
       s.write('\n');
-      s.flush();
+      // Never let a write race with a remote close crash the app: flush()
+      // reports a closed/broken socket as an async error, so swallow it.
+      unawaited(s.flush().catchError((Object _) {}));
     } catch (_) {}
   }
 
@@ -275,12 +265,34 @@ void _onLine(String line) {
 // Engine facade: pick a transport and expose the touchpad protocol.
 // ---------------------------------------------------------------------------
 
+/// Backends that expose a native multi-touch touchpad and therefore consume
+/// raw `t` touch frames instead of synthetic gesture commands:
+/// Linux uinput and the Windows 11 synthetic precision touchpad.
+const Set<String> _rawTouchBackends = <String>{'uinput', 'win32-touchpad'};
+
 /// "ready backend=uinput" -> "uinput"
 String? _parseBackend(String rest) {
   final payload = rest.substring('ready '.length).trim();
   return payload.startsWith('backend=')
       ? payload.substring('backend='.length)
       : payload;
+}
+
+/// Parse one daemon `state ...` line into an [EngineState]. Shared by both
+/// transports so the protocol stays decoded in exactly one place.
+EngineState? _parseStateLine(String line) {
+  if (!line.startsWith('state ')) return null;
+  final rest = line.substring(6);
+  if (rest == 'connecting') {
+    return const EngineState(EnginePhase.starting);
+  }
+  if (rest.startsWith('ready ')) {
+    return EngineState(EnginePhase.ready, backend: _parseBackend(rest));
+  }
+  if (rest.startsWith('lost ')) {
+    return EngineState(EnginePhase.lost, message: rest.substring(5));
+  }
+  return null;
 }
 
 class TouchpadEngine {
@@ -336,7 +348,7 @@ class TouchpadEngine {
   void _onState(EngineState s) {
     _phase = s.phase;
     if (s.phase == EnginePhase.ready) {
-      _rawTouchpad = s.backend == 'uinput';
+      _rawTouchpad = _rawTouchBackends.contains(s.backend);
     }
     if (!_states.isClosed) {
       _states.add(s);

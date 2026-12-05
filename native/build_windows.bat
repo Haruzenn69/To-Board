@@ -9,6 +9,7 @@ if not exist "%GCC%" ( set "GCC=gcc.exe" )
 rem gcc driver spawns cc1/as which need the mingw runtime DLLs on PATH.
 if exist "C:\msys64\mingw64\bin" set "PATH=C:\msys64\mingw64\bin;%PATH%"
 
+if not exist "%~dp0build" mkdir "%~dp0build"
 echo CC=%GCC%
 "%GCC%" -O2 -Wall -Wextra -std=gnu11 -o "%~dp0build\touchpad-helper.exe" "%~dp0win_helper.c" -lws2_32
 if errorlevel 1 goto :fail
