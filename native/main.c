@@ -965,7 +965,10 @@ x11_keysym(int key)
     case 66:  return XK_F8;
     case 67:  return XK_F9;
     case 68:  return XK_F10;
+    case 69:  return XK_Num_Lock;
     case 70:  return XK_Scroll_Lock;
+    case 87:  return XK_F11;
+    case 88:  return XK_F12;
     case 97:  return XK_Control_R;
     case 99:  return XK_Print;
     case 100: return XK_Alt_R;

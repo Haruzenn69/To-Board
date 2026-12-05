@@ -14,10 +14,34 @@ class EngineState {
   const EngineState(this.phase, {this.backend, this.message});
 }
 
+/// Lock-LED state of the desktop keyboard (physical or injected).
+class KeyboardLockState {
+  final bool capsLock;
+  final bool numLock;
+
+  const KeyboardLockState({required this.capsLock, required this.numLock});
+
+  @override
+  bool operator ==(Object other) =>
+      other is KeyboardLockState &&
+      other.capsLock == capsLock &&
+      other.numLock == numLock;
+
+  @override
+  int get hashCode => Object.hash(capsLock, numLock);
+
+  @override
+  String toString() => 'KeyboardLockState(capsLock: $capsLock, numLock: $numLock)';
+}
+
 /// Abstraction over the two ways the app talks to the input daemon:
 /// a local helper subprocess (desktop) or a TCP connection (phone / remote).
 abstract class InputTransport {
   Stream<EngineState> get states;
+
+  /// Called for every `locks <caps> <num>` line from the daemon.
+  void Function(KeyboardLockState state)? onLocks;
+
   Future<void> start();
   Future<void> stop();
   void send(String line);
@@ -36,6 +60,9 @@ class _LocalProcessTransport implements InputTransport {
       StreamController<EngineState>.broadcast();
   Process? _proc;
   bool _running = false;
+
+  @override
+  void Function(KeyboardLockState state)? onLocks;
 
   @override
   Stream<EngineState> get states => _states.stream;
@@ -128,6 +155,11 @@ class _LocalProcessTransport implements InputTransport {
   }
 
   void _onLine(String line) {
+    final locks = _parseLocksLine(line);
+    if (locks != null) {
+      onLocks?.call(locks);
+      return;
+    }
     final state = _parseStateLine(line);
     if (state != null) {
       _emit(state.phase, backend: state.backend, message: state.message);
@@ -173,6 +205,17 @@ class _SocketTransport implements InputTransport {
       StreamController<EngineState>.broadcast();
   Socket? _socket;
   bool _running = false;
+  Timer? _heartbeat;
+  DateTime _lastLine = DateTime.now();
+
+  @override
+  void Function(KeyboardLockState state)? onLocks;
+
+  /// A silently dropped Wi-Fi/USB link (no FIN/RST) can leave the socket open
+  /// forever and the UI stuck on "Connected". Ping the daemon and mark the
+  /// link lost if nothing comes back within [_heartbeatTimeout].
+  static const _heartbeatInterval = Duration(seconds: 2);
+  static const _heartbeatTimeout = Duration(seconds: 8);
 
   @override
   Stream<EngineState> get states => _states.stream;
@@ -187,6 +230,8 @@ class _SocketTransport implements InputTransport {
   @override
   Future<void> stop() async {
     _running = false;
+    _heartbeat?.cancel();
+    _heartbeat = null;
     _socket?.destroy();
     _socket = null;
   }
@@ -209,7 +254,23 @@ class _SocketTransport implements InputTransport {
         return;
       }
       _socket = sock;
+      final active = sock;
       _emit(EnginePhase.starting);
+      _lastLine = DateTime.now();
+      _heartbeat?.cancel();
+      _heartbeat = Timer.periodic(_heartbeatInterval, (_) {
+        if (!_running || _socket != active) return;
+        if (DateTime.now().difference(_lastLine) > _heartbeatTimeout) {
+          _emit(EnginePhase.lost, message: 'connection timeout');
+          active.destroy();
+          return;
+        }
+        try {
+          active.write('ping\n');
+        } catch (_) {
+          active.destroy();
+        }
+      });
       final sub = utf8.decoder
           .bind(sock)
           .transform(const LineSplitter())
@@ -217,6 +278,8 @@ class _SocketTransport implements InputTransport {
         _emit(EnginePhase.lost, message: 'read error');
       });
       await sock.done.then((_) {}, onError: (_) {});
+      _heartbeat?.cancel();
+      _heartbeat = null;
       await sub.cancel();
       if (_socket == sock) {
         _socket = null;
@@ -229,6 +292,12 @@ class _SocketTransport implements InputTransport {
   }
 
   void _onLine(String line) {
+    _lastLine = DateTime.now();
+    final locks = _parseLocksLine(line);
+    if (locks != null) {
+      onLocks?.call(locks);
+      return;
+    }
     final state = _parseStateLine(line);
     if (state != null) {
       _emit(state.phase, backend: state.backend, message: state.message);
@@ -278,6 +347,17 @@ String? _parseBackend(String rest) {
       : payload;
 }
 
+/// "locks 1 0" -> Caps on, Num Lock off. Shared by both transports.
+KeyboardLockState? _parseLocksLine(String line) {
+  if (!line.startsWith('locks ')) return null;
+  final parts = line.substring(6).trim().split(RegExp(r'[\s,]+'));
+  if (parts.length < 2) return null;
+  return KeyboardLockState(
+    capsLock: parts[0] == '1',
+    numLock: parts[1] == '1',
+  );
+}
+
 /// Parse one daemon `state ...` line into an [EngineState]. Shared by both
 /// transports so the protocol stays decoded in exactly one place.
 EngineState? _parseStateLine(String line) {
@@ -306,10 +386,14 @@ class TouchpadEngine {
 
   final StreamController<EngineState> _states =
       StreamController<EngineState>.broadcast();
+  final StreamController<KeyboardLockState> _locks =
+      StreamController<KeyboardLockState>.broadcast();
   InputTransport? _transport;
   StreamSubscription<EngineState>? _sub;
   EnginePhase _phase = EnginePhase.starting;
   bool _rawTouchpad = false;
+  bool _capsLock = false;
+  bool _numLock = false;
 
   bool get remote => host != null && port != null;
   EnginePhase get phase => _phase;
@@ -320,11 +404,16 @@ class TouchpadEngine {
   bool get wantsRawTouch => _rawTouchpad;
   Stream<EngineState> get states => _states.stream;
 
+  bool get capsLock => _capsLock;
+  bool get numLock => _numLock;
+  Stream<KeyboardLockState> get locks => _locks.stream;
+
   Future<void> start() async {
     final t = remote
         ? _SocketTransport(host: host!, port: port!)
         : _LocalProcessTransport(helperPath: _helperPath);
     _transport = t;
+    t.onLocks = _onLocks;
     _sub = t.states.listen(_onState);
     await t.start();
   }
@@ -343,16 +432,38 @@ class TouchpadEngine {
       await t.stop();
     }
     _phase = EnginePhase.starting;
+    _rawTouchpad = false;
+    // Tell listeners too, otherwise a UI that is torn down/restarted can keep
+    // showing "Connected" from the last ready state.
+    if (!_states.isClosed) {
+      _states.add(const EngineState(EnginePhase.starting));
+    }
   }
 
   void _onState(EngineState s) {
     _phase = s.phase;
-    if (s.phase == EnginePhase.ready) {
-      _rawTouchpad = _rawTouchBackends.contains(s.backend);
-    }
+    _rawTouchpad = s.phase == EnginePhase.ready &&
+        _rawTouchBackends.contains(s.backend);
     if (!_states.isClosed) {
       _states.add(s);
     }
+  }
+
+  void _onLocks(KeyboardLockState state) {
+    if (state == KeyboardLockState(capsLock: _capsLock, numLock: _numLock)) {
+      return;
+    }
+    _capsLock = state.capsLock;
+    _numLock = state.numLock;
+    if (!_locks.isClosed) {
+      _locks.add(state);
+    }
+  }
+
+  /// Mirror an optimistic lock toggle from the on-screen keyboard while the
+  /// daemon round-trip is in flight (and to keep the cache across remounts).
+  void noteLocks({required bool capsLock, required bool numLock}) {
+    _onLocks(KeyboardLockState(capsLock: capsLock, numLock: numLock));
   }
 
   void sendLine(String line) => _transport?.send(line);
@@ -393,6 +504,7 @@ class TouchpadEngine {
   void keyboardMode(bool on) => sendLine('kb ${on ? 1 : 0}');
 
   void dispose() {
+    _locks.close();
     _states.close();
   }
 }

@@ -25,12 +25,19 @@ aplikasi Flutter di HP dan daemon native kecil di laptop.
 - **🧩 Satu codebase, tiga backend desktop.** Linux memakai libei (portal
   Wayland), lalu uinput, lalu XTest (X11). Windows 10 dan yang lebih lama
   jatuh ke event sintetis `SendInput`.
-- **⌨️ Keyboard bergaya laptop.** Esc, F1-F12, PrtSc, Del, PgUp/PgDn, Home/End,
-  tombol panah, dua tombol Win, dan blok QWERTY lengkap. Di Linux keyboard
-  memakai perangkat virtual terpisah supaya mengetik tidak mengganggu touchpad.
+- **⌨️ Keyboard bergaya laptop.** Esc, F1-F12, PrtSc, NumLk, Del, PgUp/PgDn,
+  Home/End, tombol panah, dua tombol Win, dan blok QWERTY lengkap. Tombol
+  **Caps** dan **NumLk** menyala saat lock-nya aktif, dan daemon Windows
+  mengirim status lock asli supaya highlight ikut berubah walau kamu menekan
+  Caps/NumLk di keyboard fisik. Di Linux keyboard memakai perangkat virtual
+  terpisah supaya mengetik tidak mengganggu touchpad.
 - **🔌 Jalan lewat USB dan Wi-Fi.** USB cuma butuh `adb reverse` (tanpa IP,
   tanpa port forwarding di router). Wi-Fi/hotspot jalan lewat TCP biasa dengan
   pencarian laptop otomatis di LAN.
+- **🧭 Kontrol lewat tray Windows.** Daemon berjalan tersembunyi dan punya ikon
+  di notification area (hidden icons). Klik kanan untuk **Show/Hide console**,
+  **Restart service** (memulihkan koneksi tanpa cabut USB/ganti Wi-Fi), atau
+  **Exit**. Klik dua kali untuk menampilkan/menyembunyikan konsol log.
 - **🔒 Sepenuhnya offline.** Semua berjalan di perangkat kamu sendiri; tanpa
   akun, tanpa telemetry, tanpa internet.
 
@@ -123,7 +130,25 @@ native\setup.bat
 
 Script ini mencari (atau build) daemon, membuka TCP 4321 masuk di Windows
 Firewall, opsional mendaftarkannya auto-start saat login, lalu menjalankannya
-di `0.0.0.0:4321`.
+di `0.0.0.0:4321`. Daemon berjalan tersembunyi di background tanpa jendela
+konsol; auto-start memakai launcher `.vbs` di folder Startup.
+
+Setelah berjalan, cari ikon **To Board** di notification area (klik panah
+`^` untuk hidden icons). Klik kanan untuk menu:
+
+| Menu | Fungsi |
+| --- | --- |
+| Show / Hide console | Tampilkan atau sembunyikan jendela log. Tombol close konsol dinonaktifkan supaya service tidak ikut mati |
+| Restart service | Benar-benar menutup service (listener + perangkat input), lalu start lagi; client lama diputus dan HP reconnect otomatis tanpa cabut USB/ganti Wi-Fi |
+| Exit | Hentikan daemon dengan rapi (semua tombol/tombol keyboard dilepas) |
+
+Saat konsol ditampilkan, ketik satu huruf tanpa Enter:
+
+| Tombol | Fungsi |
+| --- | --- |
+| `q` | Exit (sama dengan menu Exit) |
+| `r` | Restart service (stop lalu start ulang) |
+| `b` | Background (sembunyikan konsol lagi) |
 
 Manual:
 
@@ -170,6 +195,10 @@ native\adb-reverse.cmd     # Windows
 Halaman Settings aplikasi menampilkan perintah lengkap dan tombol copy:
 `adb reverse tcp:4321 tcp:4321`. IP laptop yang kosong otomatis fallback ke
 mode USB.
+
+> Catatan: daemon **tidak** menjalankan `adb reverse` - itu dijalankan di sisi
+> laptop oleh `adb-reverse.cmd`/`.sh` atau manual. Daemon hanya menerima baris
+> protokol di port 4321 lalu menyuntikkan input ke OS.
 
 Di hotspot Android, HP biasanya `192.168.43.1` dan laptop mendapat alamat di
 `192.168.43.0/24`; fitur **Scan** otomatis memeriksa subnet privat.
@@ -249,7 +278,8 @@ Satu perintah per baris. Koordinat di frame `t` dinormalisasi ke `[0, 1]`;
 | `ping` / `quit` | Cek hidup / matikan |
 
 Baris output: `state ready backend=<name>`, `state lost <reason>`,
-`err <message>`, `pong`.
+`locks <caps> <num>` (status Caps/Num Lock desktop, `0`/`1`), `err <message>`,
+`pong`.
 
 ## 📁 Struktur project
 
@@ -281,6 +311,10 @@ test/                    Unit dan widget test
 | Windows 10 tidak punya gestur native | Normal: pakai tabel gestur sintetis di atas |
 | Linux Wayland: tidak ada input | Pastikan akses libei/portal; coba `TOUCHPAD_BACKEND=uinput` setelah izin, atau `x11` di X11 |
 | uinput permission denied | Masuk grup `input` dan tambahkan udev rule untuk `/dev/uinput`, lalu login ulang |
+| Jendela konsol helper muncul sekilas | Normal saat dijalankan manual; `setup.bat`/launcher `.vbs` menjalankannya benar-benar hidden, dan helper menyembunyikan konsolnya sendiri bila tidak dipakai bersama terminal |
+| Aplikasi masih bilang "Connected" padahal koneksi putus | Sudah ada heartbeat: jika tidak ada balasan `pong` selama 8 detik, aplikasi menandai koneksi lost dan mencoba reconnect otomatis. Bisa juga tekan **Retry** atau **Restart service** dari tray |
+| Koneksi macet / perlu reset tanpa cabut kabel | Klik kanan ikon tray → **Restart service** (stop lalu start ulang) |
+| USB tiba-tiba tidak bisa connect | Daemon sekarang memakai TCP keepalive dan menerima client terbaru, jadi sesi USB yang mati tidak lagi memblokir koneksi berikutnya. Jika tunnel `adb reverse` sendiri yang hilang (cabut/colok kabel), jalankan ulang `native/adb-reverse.cmd`/`.sh` |
 | Mode USB tidak bisa konek | Aktifkan USB debugging, jalankan `adb reverse tcp:4321 tcp:4321`, cek dengan `adb reverse --list` |
 | Mode Wi-Fi tidak bisa konek | Daemon dijalankan dengan `--host 0.0.0.0`, TCP 4321 diizinkan di firewall, HP dan laptop satu subnet |
 | Scan tidak menemukan apa pun | Ketik IP laptop manual; cek firewall dan pastikan daemon berjalan |

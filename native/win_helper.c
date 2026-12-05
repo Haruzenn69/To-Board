@@ -58,7 +58,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <mstcpip.h>
 
+#include <conio.h>
 #include <fcntl.h>
 #include <io.h>
 #include <math.h>
@@ -78,6 +81,10 @@ static int nheld_keys = 0;
 
 static DWORD last_cmd_ms = 0; /* GetTickCount() of last handled command */
 #define IDLE_RELEASE_MS 800   /* auto-release stuck non-modifier keys past this */
+
+/* Last Caps/Num Lock state reported to the app (-1 = not sent yet). */
+static int last_caps_lock = -1;
+static int last_num_lock = -1;
 
 /* Modifier keys are meant to be held long (user reaches for the next key),
  * so the idle watchdog must never release them early, otherwise combos like
@@ -109,6 +116,27 @@ static void idle_release_keys(void); /* defined below with release guard */
 
 static bool use_sock = false;   /* replies/state go to the socket when true */
 static SOCKET out_sock = INVALID_SOCKET;
+static SOCKET g_listen_sock = INVALID_SOCKET; /* for pending-client checks */
+
+/* Partial line buffer shared by stdin and socket input. Reset when a new
+ * client connects so a half-received line cannot corrupt the next session. */
+static char inbuf[4096];
+static size_t inlen = 0;
+
+/* --------------------------------------------------------- tray control */
+/* The tray thread only flips these flags; the server loop owns all sockets,
+ * so nothing is closed from underneath a blocking recv/accept. */
+static volatile LONG g_restart = 0;
+static volatile LONG g_exit = 0;
+static HWND g_tray_hwnd = NULL;
+static NOTIFYICONDATAW g_nid;
+static UINT g_taskbar_created = 0;
+static wchar_t g_tray_tip[128];
+
+#define WM_TRAY_ICON (WM_APP + 1)
+#define IDM_TRAY_CONSOLE 41001
+#define IDM_TRAY_RESTART 41002
+#define IDM_TRAY_EXIT 41003
 
 /* ------------------------------------------------------------- output */
 
@@ -149,6 +177,21 @@ dlog(const char *fmt, ...)
     (void)vfprintf(stderr, fmt, ap);
     (void)fprintf(stderr, "\n");
     va_end(ap);
+}
+
+/* Tell the app about the desktop's lock LEDs so it can highlight Caps/NumLk
+ * even when the physical keyboard toggled them. Only changes are sent; the
+ * caller resets the cache before a new session to force the initial state. */
+static void
+poll_locks(void)
+{
+    int caps = (GetKeyState(VK_CAPITAL) & 1) ? 1 : 0;
+    int num = (GetKeyState(VK_NUMLOCK) & 1) ? 1 : 0;
+    if (caps == last_caps_lock && num == last_num_lock)
+        return;
+    last_caps_lock = caps;
+    last_num_lock = num;
+    reply("locks %d %d", caps, num);
 }
 
 /* ------------------------------------------- precision touchpad injection */
@@ -446,17 +489,32 @@ static bool
 fill_source(void)
 {
     char tmp[1024];
-    static char inbuf[4096];
-    static size_t inlen = 0;
 
+    /* Stop immediately even while the phone is streaming frames: a tray or
+     * console command must not wait for the traffic to pause. */
+    if (use_sock && (g_exit || g_restart))
+        return false;
+
+    poll_locks();
     int r;
     if (use_sock) {
         r = recv(out_sock, tmp, (int)sizeof tmp, 0);
         if (r == SOCKET_ERROR) {
             int err = WSAGetLastError();
             if (err == WSAETIMEDOUT) {
-                /* Receive timeout (SO_RCVTIMEO): socket is idle, run the
-                 * held-key watchdog in case a key-up was dropped. */
+                /* Receive timeout (SO_RCVTIMEO): socket is idle. If a new
+                 * client is already waiting, drop this (possibly half-dead)
+                 * session so the server loop can accept the fresh one. */
+                if (g_listen_sock != INVALID_SOCKET) {
+                    fd_set pending;
+                    FD_ZERO(&pending);
+                    FD_SET(g_listen_sock, &pending);
+                    struct timeval zero;
+                    zero.tv_sec = 0;
+                    zero.tv_usec = 0;
+                    if (select(0, &pending, NULL, NULL, &zero) > 0)
+                        return false;
+                }
                 idle_release_keys();
                 return true;
             }
@@ -671,9 +729,8 @@ key_vk(int code)
     case 66: return (KeyMap){VK_F8, false};
     case 67: return (KeyMap){VK_F9, false};
     case 68: return (KeyMap){VK_F10, false};
-    /* evdev 69/70 are Num Lock / Scroll Lock; the app labels F11/F12 but
-     * passes those raw codes, so keep behavior identical to the Linux
-     * helper which forwards them verbatim. */
+    case 87: return (KeyMap){VK_F11, false};
+    case 88: return (KeyMap){VK_F12, false};
     case 69: return (KeyMap){VK_NUMLOCK, false};
     case 70: return (KeyMap){VK_SCROLL, false};
     case 97: return (KeyMap){VK_RCONTROL, true};
@@ -965,13 +1022,262 @@ wsd(const char *msg)
     dlog("wait: %s (%lu)", msg, (unsigned long)WSAGetLastError());
 }
 
+/* Started from Explorer, a shortcut, or spawned by the desktop app, this
+ * console belongs to the daemon alone and is pure visual noise. Hide it so the
+ * helper lives in the background. When the user launched us from an existing
+ * terminal the console is shared with the shell, so leave it alone. */
+static void
+hide_console_if_owned(void)
+{
+    HWND console = GetConsoleWindow();
+    if (console == NULL) return;
+    DWORD pids[2];
+    if (GetConsoleProcessList(pids, 2) <= 1)
+        ShowWindow(console, SW_HIDE);
+}
+
+static SOCKET
+open_listener(const char *host, int pnum)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) {
+        wsd("socket");
+        return INVALID_SOCKET;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = inet_addr(host);
+    sa.sin_port = htons((unsigned short)pnum);
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR ||
+        listen(s, 4) == SOCKET_ERROR) {
+        wsd("bind/listen");
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    fprintf(stderr, "listening on %s:%d (LAN mode: phone connects to this IP; "
+                    "loopback-only adb reverse keeps working)\n",
+            host, pnum);
+    return s;
+}
+
+/* A real restart: close the listener, release everything, wait a moment, then
+ * bind and init again. Retries briefly in case the old port is still draining. */
+static SOCKET
+reopen_listener(const char *host, int pnum)
+{
+    for (int i = 0; i < 20; i++) {
+        SOCKET s = open_listener(host, pnum);
+        if (s != INVALID_SOCKET)
+            return s;
+        Sleep(250);
+    }
+    return INVALID_SOCKET;
+}
+
+/* Keepalive lets a half-open USB/Wi-Fi session die on its own instead of
+ * blocking the single-client accept loop forever. */
+static void
+tune_client_socket(SOCKET cs)
+{
+    int ka = 1;
+    setsockopt(cs, SOL_SOCKET, SO_KEEPALIVE, (const char *)&ka, sizeof ka);
+    struct tcp_keepalive kv;
+    kv.onoff = 1;
+    kv.keepalivetime = 5000;
+    kv.keepaliveinterval = 1000;
+    DWORD bytes = 0;
+    (void)WSAIoctl(cs, SIO_KEEPALIVE_VALS, &kv, sizeof kv, NULL, 0, &bytes,
+                   NULL, NULL);
+}
+
+/* Console hotkeys: q = exit, r = restart, b = background (hide console). */
+static DWORD WINAPI
+console_input_thread(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        int ch = _getch();
+        if (ch == 'q' || ch == 'Q') {
+            InterlockedExchange(&g_exit, 1);
+            return 0;
+        }
+        if (ch == 'r' || ch == 'R') {
+            InterlockedExchange(&g_restart, 1);
+            continue;
+        }
+        if (ch == 'b' || ch == 'B') {
+            HWND console = GetConsoleWindow();
+            if (console != NULL)
+                ShowWindow(console, SW_HIDE);
+        }
+    }
+}
+
+static void
+start_console_input(void)
+{
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (in == NULL || in == INVALID_HANDLE_VALUE)
+        return;
+    if (GetFileType(in) != FILE_TYPE_CHAR)
+        return; /* redirected stdin: no console keys to read */
+    HANDLE h = CreateThread(NULL, 0, console_input_thread, NULL, 0, NULL);
+    if (h != NULL)
+        CloseHandle(h);
+    fprintf(stderr, "console: q=exit  r=restart  b=background\n");
+}
+
+static void
+tray_add_icon(void)
+{
+    memset(&g_nid, 0, sizeof g_nid);
+    g_nid.cbSize = sizeof g_nid;
+    g_nid.hWnd = g_tray_hwnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAY_ICON;
+    g_nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512)); /* IDI_APPLICATION */
+    lstrcpynW(g_nid.szTip, g_tray_tip,
+              (int)(sizeof g_nid.szTip / sizeof g_nid.szTip[0]));
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+/* Show/hide the log console. The console's own close button is disabled while
+ * visible: closing it would terminate the process, but this daemon must stay
+ * alive in the tray. Use "Hide console" or "Exit" from the tray menu. */
+static void
+tray_toggle_console(void)
+{
+    HWND console = GetConsoleWindow();
+    if (console == NULL) return;
+    if (IsWindowVisible(console)) {
+        ShowWindow(console, SW_HIDE);
+        return;
+    }
+    ShowWindow(console, SW_SHOW);
+    SetForegroundWindow(console);
+    HMENU menu = GetSystemMenu(console, FALSE);
+    if (menu != NULL)
+        DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
+}
+
+static void
+tray_show_menu(void)
+{
+    HWND console = GetConsoleWindow();
+    bool visible = console != NULL && IsWindowVisible(console);
+    HMENU menu = CreatePopupMenu();
+    if (menu == NULL) return;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, g_tray_tip);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_CONSOLE,
+                visible ? L"Hide console" : L"Show console");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_RESTART, L"Restart service");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"Exit");
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_tray_hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0,
+                   g_tray_hwnd, NULL);
+    PostMessageW(g_tray_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+static LRESULT CALLBACK
+tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_taskbar_created != 0 && msg == g_taskbar_created) {
+        tray_add_icon(); /* Explorer restarted: put the icon back */
+        return 0;
+    }
+    switch (msg) {
+    case WM_TRAY_ICON:
+        if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU)
+            tray_show_menu();
+        else if (LOWORD(lp) == WM_LBUTTONDBLCLK)
+            tray_toggle_console();
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDM_TRAY_CONSOLE:
+            tray_toggle_console();
+            return 0;
+        case IDM_TRAY_RESTART:
+            InterlockedExchange(&g_restart, 1);
+            return 0;
+        case IDM_TRAY_EXIT:
+            InterlockedExchange(&g_exit, 1);
+            return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static DWORD WINAPI
+tray_thread(LPVOID arg)
+{
+    (void)arg;
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = tray_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"ToBoardDaemonTray";
+    RegisterClassExW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"To Board",
+                                0, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    if (hwnd == NULL) return 0;
+    g_tray_hwnd = hwnd;
+    g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    tray_add_icon();
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    return 0;
+}
+
+static void
+tray_start(const char *host, int port)
+{
+    char tip[128];
+    snprintf(tip, sizeof tip,
+             "To Board daemon - %s:%d (right-click for menu)", host, port);
+    MultiByteToWideChar(CP_UTF8, 0, tip, -1, g_tray_tip,
+                        (int)(sizeof g_tray_tip / sizeof g_tray_tip[0]));
+    HANDLE h = CreateThread(NULL, 0, tray_thread, NULL, 0, NULL);
+    if (h != NULL) CloseHandle(h);
+}
+
+static void
+tray_stop(void)
+{
+    if (g_tray_hwnd != NULL)
+        PostMessageW(g_tray_hwnd, WM_CLOSE, 0, 0);
+}
+
 int
 main(int argc, char **argv)
 {
+    hide_console_if_owned();
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 
     SOCKET listen_sock = INVALID_SOCKET;
+    int pnum = 0;
     const char *port = NULL;
     const char *host = "127.0.0.1"; /* default: loopback only (safe) */
     for (int i = 1; i < argc; i++) {
@@ -982,7 +1288,7 @@ main(int argc, char **argv)
     }
 
     if (port != NULL) {
-        int pnum = atoi(port);
+        pnum = atoi(port);
         if (pnum <= 0 || pnum > 65535) {
             fprintf(stderr, "error: invalid port %s\n", port);
             return 2;
@@ -992,68 +1298,105 @@ main(int argc, char **argv)
             fprintf(stderr, "error: WSAStartup failed\n");
             return 2;
         }
-        listen_sock = socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_sock == INVALID_SOCKET) {
-            wsd("socket");
+        listen_sock = open_listener(host, pnum);
+        if (listen_sock == INVALID_SOCKET)
             return 2;
-        }
-        int one = 1;
-        setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
-                   sizeof one);
-        struct sockaddr_in sa = {0};
-        sa.sin_family = AF_INET;
-        sa.sin_addr.s_addr = inet_addr(host);
-        sa.sin_port = htons((unsigned short)pnum);
-        if (bind(listen_sock, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR ||
-            listen(listen_sock, 1) == SOCKET_ERROR) {
-            wsd("bind/listen");
-            closesocket(listen_sock);
-            return 2;
-        }
-        fprintf(stderr, "listening on %s:%s (LAN mode: phone connects to "
-                "this IP; loopback-only adb reverse keeps working)\n",
-                host, port);
+        g_listen_sock = listen_sock;
     }
 
     /* Prefer the native Windows 11 precision touchpad; otherwise the app uses
      * the SendInput synthetic backend. Created once and reused across
      * reconnects so the device stays stable. */
-    const bool have_tp = tp_init();
-    const char *backend = have_tp ? "win32-touchpad" : "win32";
-    if (!have_tp)
+    const char *backend = tp_init() ? "win32-touchpad" : "win32";
+    if (strcmp(backend, "win32") == 0)
         fprintf(stderr, "note: synthetic precision touchpad unavailable; "
                         "using SendInput backend (backend=win32)\n");
 
     if (listen_sock == INVALID_SOCKET) {
         /* Local helper: raw stdin/stdout. SendInput is always available, so
          * announce ready straight away. */
+        last_caps_lock = last_num_lock = -1;
         reply("state ready backend=%s", backend);
+        poll_locks();
         serve();
         reply("state lost stdin-closed");
     } else {
+        tray_start(host, pnum);
+        start_console_input();
         for (;;) {
+            if (g_exit)
+                break;
+
+            /* Full restart: close the service, wait, then start it again. */
+            if (g_restart) {
+                InterlockedExchange(&g_restart, 0);
+                fprintf(stderr, "service: stopping...\n");
+                release_all();
+                closesocket(listen_sock);
+                listen_sock = INVALID_SOCKET;
+                g_listen_sock = INVALID_SOCKET;
+                tp_shutdown();
+                Sleep(300);
+                listen_sock = reopen_listener(host, pnum);
+                g_listen_sock = listen_sock;
+                if (listen_sock == INVALID_SOCKET) {
+                    wsd("restart/bind");
+                    break;
+                }
+                backend = tp_init() ? "win32-touchpad" : "win32";
+                fprintf(stderr, "service: started (backend=%s)\n", backend);
+                continue;
+            }
+
+            /* Wait for a client with a short timeout so the tray/console flags
+             * are noticed promptly even while nobody is connected. */
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(listen_sock, &set);
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 250000;
+            int sel = select(0, &set, NULL, NULL, &tv);
+            if (sel == SOCKET_ERROR) {
+                wsd("select");
+                break;
+            }
+            if (sel == 0)
+                continue;
+
             struct sockaddr_in c = {0};
             int clen = (int)sizeof c;
             SOCKET cs = accept(listen_sock, (struct sockaddr *)&c, &clen);
             if (cs == INVALID_SOCKET) {
+                if (g_exit || g_restart)
+                    continue;
                 wsd("accept");
                 break;
             }
             use_sock = true;
             out_sock = cs;
+            inlen = 0; /* never inherit a partial line from a previous client */
+            tune_client_socket(cs);
             /* Poll the socket every 100ms so a dropped key-up heals quickly:
              * on timeout fill_source() runs idle_release_keys(). */
             int rcvtimeo = 100;
             setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcvtimeo,
                        sizeof rcvtimeo);
+            last_caps_lock = last_num_lock = -1;
             reply("state ready backend=%s", backend);
+            poll_locks();
             serve();
             closesocket(cs);
             use_sock = false;
             out_sock = INVALID_SOCKET;
+            if (g_exit)
+                break;
+            /* A restart flag set during the session is handled at loop top. */
         }
+        g_listen_sock = INVALID_SOCKET;
         closesocket(listen_sock);
     }
+    tray_stop();
     tp_shutdown();
     return 0;
 }

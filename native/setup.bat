@@ -3,8 +3,8 @@ rem ------------------------------------------------------------------
 rem One-stop Windows setup for the touchpad LAN daemon.
 rem  - locates touchpad-helper.exe (next to this script, or in build\)
 rem  - opens inbound TCP 4321 in Windows Firewall (needs admin once)
-rem  - optionally registers the daemon to start at login
-rem  - starts the daemon right now
+rem  - optionally registers the daemon to start hidden at login
+rem  - starts the daemon hidden in the background right now
 rem ------------------------------------------------------------------
 setlocal
 title Touchpad helper setup
@@ -61,9 +61,11 @@ goto :afterstart
 
 :addstartup
 set "STARTUP=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
->  "%STARTUP%\touchpad-daemon.bat" echo @echo off
->> "%STARTUP%\touchpad-daemon.bat" echo start "" /min "%EXE%" --listen 4321 --host 0.0.0.0
-echo       Added touchpad-daemon.bat to your Startup folder.
+rem Migration: old installs used a .bat that flashed a console window.
+if exist "%STARTUP%\touchpad-daemon.bat" del "%STARTUP%\touchpad-daemon.bat"
+>  "%STARTUP%\touchpad-daemon.vbs" echo Set sh = CreateObject("WScript.Shell")
+>> "%STARTUP%\touchpad-daemon.vbs" echo sh.Run """%EXE%"" --listen 4321 --host 0.0.0.0", 0, False
+echo       Added touchpad-daemon.vbs to your Startup folder (hidden, no console).
 :afterstart
 echo.
 
@@ -75,8 +77,9 @@ echo       Port 4321 already in use - daemon may already be running.
 goto :done
 
 :launch
-start "" /min "%EXE%" --listen 4321 --host 0.0.0.0
-echo       Daemon launching in background on 0.0.0.0:4321.
+rem Start it with a hidden window so no console stays on screen.
+powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '%EXE%' -ArgumentList '--listen','4321','--host','0.0.0.0' -WindowStyle Hidden"
+echo       Daemon running hidden in the background on 0.0.0.0:4321.
 
 :done
 echo.

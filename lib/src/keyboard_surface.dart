@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'touchpad_engine.dart';
@@ -10,7 +12,8 @@ class KeyboardSurface extends StatefulWidget {
 
   final TouchpadEngine engine;
 
-  /// Invoked when the special Swch key is pressed to go back to the touchpad.
+  /// Reserved for a special switch key. The top bar already has a
+  /// touchpad/keyboard toggle, and the former Swch key is now NumLk.
   final VoidCallback? onSwitch;
 
   @override
@@ -28,13 +31,23 @@ KDef _d(String label, int? code, [double flex = 1]) =>
 class _KeyboardSurfaceState extends State<KeyboardSurface> {
   final Set<int> _held = <int>{};
 
+  // Mirrors the desktop lock LEDs. The daemon reports them, so a lock toggled
+  // on a physical keyboard highlights here too; the engine caches the last
+  // value so it survives switching to the touchpad and back.
+  bool _capsLock = false;
+  bool _numLock = false;
+  StreamSubscription<KeyboardLockState>? _lockSub;
+
+  static const int _capsCode = 58; // KEY_CAPSLOCK
+  static const int _numCode = 69; // KEY_NUMLOCK
+
   static final List<List<KDef>> _rows = [
     [
       _d('Esc', 1),
       _d('F1', 59), _d('F2', 60), _d('F3', 61), _d('F4', 62),
       _d('F5', 63), _d('F6', 64), _d('F7', 65), _d('F8', 66),
-      _d('F9', 67), _d('F10', 68), _d('F11', 69), _d('F12', 70),
-      _d('PrtSc', 99), _d('Swch', null), _d('Del', 111),
+      _d('F9', 67), _d('F10', 68), _d('F11', 87), _d('F12', 88),
+      _d('PrtSc', 99), _d('NumLk', 69), _d('Del', 111),
     ],
     [
       _d('`', 41), _d('1', 2), _d('2', 3), _d('3', 4), _d('4', 5),
@@ -84,11 +97,21 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
   @override
   void initState() {
     super.initState();
+    _capsLock = widget.engine.capsLock;
+    _numLock = widget.engine.numLock;
+    _lockSub = widget.engine.locks.listen((state) {
+      if (!mounted) return;
+      setState(() {
+        _capsLock = state.capsLock;
+        _numLock = state.numLock;
+      });
+    });
     widget.engine.keyboardMode(true);
   }
 
   @override
   void dispose() {
+    _lockSub?.cancel();
     for (final code in _held) {
       widget.engine.key(code, false);
     }
@@ -99,6 +122,18 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
 
   void _down(int code) {
     _held.add(code);
+    if (code == _capsCode || code == _numCode) {
+      setState(() {
+        if (code == _capsCode) {
+          _capsLock = !_capsLock;
+        } else {
+          _numLock = !_numLock;
+        }
+      });
+      // Optimistic local state; the daemon's next `locks` line is the source
+      // of truth and also catches physical-keyboard changes.
+      widget.engine.noteLocks(capsLock: _capsLock, numLock: _numLock);
+    }
     widget.engine.key(code, true);
   }
 
@@ -117,7 +152,14 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
           for (final k in keys)
             Expanded(
               flex: (k.flex * 100).round(),
-              child: _panel(_Key(k, _down, _up, onSwitch: widget.onSwitch)),
+              child: _panel(_Key(
+                k,
+                _down,
+                _up,
+                onSwitch: widget.onSwitch,
+                active: (k.code == _capsCode && _capsLock) ||
+                    (k.code == _numCode && _numLock),
+              )),
             ),
         ],
       );
@@ -135,7 +177,7 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
 enum _KeyCategory { normal, modifier, accent }
 
 _KeyCategory _getCategory(KDef def) {
-  if (def.label == 'Enter' || def.code == null) {
+  if (def.code == null) {
     return _KeyCategory.accent;
   }
   final l = def.label;
@@ -148,6 +190,7 @@ _KeyCategory _getCategory(KDef def) {
       l == 'Del' ||
       l == 'Tab' ||
       l == 'Caps' ||
+      l == 'NumLk' ||
       l == '\u21E7' ||
       l == 'Ctrl' ||
       l == 'Win' ||
@@ -163,12 +206,16 @@ _KeyCategory _getCategory(KDef def) {
 }
 
 class _Key extends StatefulWidget {
-  const _Key(this.def, this.onDown, this.onUp, {this.onSwitch});
+  const _Key(this.def, this.onDown, this.onUp,
+      {this.onSwitch, this.active = false});
 
   final KDef def;
   final void Function(int code) onDown;
   final void Function(int code) onUp;
   final VoidCallback? onSwitch;
+
+  /// True for a lock key (Caps/NumLk) whose lock is currently on.
+  final bool active;
 
   @override
   State<_Key> createState() => _KeyState();
@@ -212,6 +259,8 @@ class _KeyState extends State<_Key> {
       ),
     };
 
+    final lit = widget.active;
+
     return Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: (_) {
@@ -227,18 +276,18 @@ class _KeyState extends State<_Key> {
       onPointerUp: (_) => _finish(),
       onPointerCancel: (_) => _finish(),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 70),
+        duration: const Duration(milliseconds: 120),
         curve: Curves.easeOutQuad,
         margin: EdgeInsets.only(
           top: _pressed ? 2.0 : 0.0,
           bottom: _pressed ? 0.0 : 2.0,
         ),
         decoration: BoxDecoration(
-          color: _pressed ? pressedColor : baseColor,
+          color: _pressed ? pressedColor : (lit ? cs.primary : baseColor),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: _pressed ? cs.primary : borderColor,
-            width: 1.0,
+            color: _pressed || lit ? cs.primary : borderColor,
+            width: lit ? 1.5 : 1.0,
           ),
           boxShadow: _pressed
               ? [
@@ -248,13 +297,20 @@ class _KeyState extends State<_Key> {
                     offset: const Offset(0, 1),
                   ),
                 ]
-              : [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.38),
-                    offset: const Offset(0, 1.8),
-                    blurRadius: 1.5,
-                  ),
-                ],
+              : lit
+                  ? [
+                      BoxShadow(
+                        color: cs.primary.withValues(alpha: 0.45),
+                        blurRadius: 7,
+                      ),
+                    ]
+                  : [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.38),
+                        offset: const Offset(0, 1.8),
+                        blurRadius: 1.5,
+                      ),
+                    ],
         ),
         child: Center(
           child: Padding(
@@ -268,7 +324,9 @@ class _KeyState extends State<_Key> {
                   fontWeight: cat == _KeyCategory.accent
                       ? FontWeight.w700
                       : FontWeight.w500,
-                  color: textColor,
+                  color: _pressed
+                      ? textColor
+                      : (lit ? cs.onPrimary : textColor),
                   letterSpacing: 0.2,
                 ),
               ),

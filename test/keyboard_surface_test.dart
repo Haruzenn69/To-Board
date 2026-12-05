@@ -113,6 +113,40 @@ void main() {
     }
   });
 
+  testWidgets('F11/F12 use real evdev codes and Enter keeps normal color',
+      (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(MaterialApp(
+        home: Scaffold(body: KeyboardSurface(engine: e))));
+    e.sent.clear();
+
+    Color? face(String label) {
+      final box = t.widget<AnimatedContainer>(find
+          .ancestor(
+              of: find.text(label),
+              matching: find.byType(AnimatedContainer))
+          .first);
+      return (box.decoration! as BoxDecoration).color;
+    }
+
+    Future<void> tap(String label) async {
+      final f = find.text(label);
+      await down(t, 1, t.getCenter(f));
+      await up(t, 1, t.getCenter(f));
+      await t.pumpAndSettle();
+    }
+
+    await tap('F11');
+    expect(e.sent, containsAllInOrder(<String>['k 87 1', 'k 87 0']));
+    expect(e.sent.where((s) => s == 'k 69 1'), isEmpty);
+
+    await tap('F12');
+    expect(e.sent, containsAllInOrder(<String>['k 88 1', 'k 88 0']));
+
+    // Enter must look like a regular key now, not the old accent color.
+    expect(face('Enter'), face('A'));
+  });
+
   testWidgets('unmounting releases any held keys before kb 0', (t) async {
     final e = _FakeEngine();
     await t.pumpWidget(MaterialApp(
@@ -129,23 +163,44 @@ void main() {
     expect(e.sent.last, 'kb 0');
   });
 
-  testWidgets('Swch key invokes onSwitch without emitting a key event',
+  testWidgets('NumLk replaces Swch; Caps and NumLk highlight when locked',
       (t) async {
     final e = _FakeEngine();
-    bool switched = false;
     await t.pumpWidget(MaterialApp(
-        home: Scaffold(
-            body: KeyboardSurface(
-                engine: e, onSwitch: () => switched = true))));
+        home: Scaffold(body: KeyboardSurface(engine: e))));
     e.sent.clear();
 
-    final swch = find.text('Swch');
-    expect(swch, findsOneWidget);
-    await down(t, 1, t.getCenter(swch));
-    await up(t, 1, t.getCenter(swch));
-    await t.pump();
+    Color? face(String label) {
+      final box = t.widget<AnimatedContainer>(find
+          .ancestor(
+              of: find.text(label),
+              matching: find.byType(AnimatedContainer))
+          .first);
+      return (box.decoration! as BoxDecoration).color;
+    }
 
-    expect(switched, isTrue);
-    expect(e.sent.where((s) => s.startsWith('k ')), isEmpty);
+    Future<void> tap(String label) async {
+      final f = find.text(label);
+      await down(t, 1, t.getCenter(f));
+      await up(t, 1, t.getCenter(f));
+      await t.pumpAndSettle();
+    }
+
+    expect(find.text('Swch'), findsNothing);
+    expect(find.text('NumLk'), findsOneWidget);
+
+    final capsOff = face('Caps');
+    await tap('Caps');
+    expect(e.sent, containsAllInOrder(<String>['k 58 1', 'k 58 0']));
+    expect(face('Caps'), isNot(capsOff));
+    await tap('Caps'); // leave it off
+    expect(face('Caps'), capsOff);
+
+    final numOff = face('NumLk');
+    await tap('NumLk');
+    expect(e.sent, containsAllInOrder(<String>['k 69 1', 'k 69 0']));
+    expect(face('NumLk'), isNot(numOff));
+    await tap('NumLk'); // leave it off
+    expect(face('NumLk'), numOff);
   });
 }
