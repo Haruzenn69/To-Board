@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'physical_pointer_overlay.dart';
+import 'touch_trail_overlay.dart';
 import 'touchpad_engine.dart';
 import 'touchpad_settings.dart';
 
@@ -25,6 +27,13 @@ class TouchpadSurface extends StatefulWidget {
 
 class _TouchpadSurfaceState extends State<TouchpadSurface> {
   final Map<int, Offset> _pointers = <int, Offset>{};
+  final ValueNotifier<TouchTrailFrame> _touchFrame =
+      ValueNotifier(const TouchTrailFrame.empty());
+  final ValueNotifier<TouchTrailFrame> _physicalTouchFrame =
+      ValueNotifier(const TouchTrailFrame.empty());
+  final Map<int, Offset> _physicalTouches = <int, Offset>{};
+  StreamSubscription<PhysicalTouchEvent>? _physicalTouchSub;
+  StreamSubscription<EngineState>? _engineSub;
 
   DateTime? _sessionStart;
   DateTime? _lastActivity;
@@ -72,6 +81,36 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
     // drops and delays data when flooded, so coalesce deltas and flush at a
     // modest fixed rate instead of per pointer event.
     _flushTimer = Timer.periodic(_flushInterval, (_) => _flushPending());
+    _physicalTouchSub =
+        widget.engine.physicalTouch.listen(_onPhysicalTouch);
+    _engineSub = widget.engine.states.listen((state) {
+      if (state.phase != EnginePhase.ready) _clearPhysicalTouches();
+    });
+  }
+
+  void _onPhysicalTouch(PhysicalTouchEvent event) {
+    if (event.down) {
+      _physicalTouches[event.id] = Offset(event.x, event.y);
+    } else {
+      _physicalTouches.remove(event.id);
+    }
+    _publishPhysicalTrail();
+  }
+
+  void _clearPhysicalTouches() {
+    if (_physicalTouches.isEmpty) return;
+    _physicalTouches.clear();
+    _publishPhysicalTrail();
+  }
+
+  void _publishPhysicalTrail() {
+    _physicalTouchFrame.value = TouchTrailFrame(
+      List<TouchContact>.unmodifiable([
+        for (final e in _physicalTouches.entries) TouchContact(e.key, e.value),
+      ]),
+      _physicalTouches.length >= _palmLimit,
+      normalized: true,
+    );
   }
 
   /// Raw native touchpad: the OS (libinput, or Windows' precision touchpad
@@ -102,7 +141,20 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
       widget.engine.sendLine('t 0');
     }
     _longPress?.cancel();
+    _physicalTouchSub?.cancel();
+    _engineSub?.cancel();
+    _physicalTouchFrame.dispose();
+    _touchFrame.dispose();
     super.dispose();
+  }
+
+  void _publishTrail() {
+    _touchFrame.value = TouchTrailFrame(
+      List<TouchContact>.unmodifiable([
+        for (final e in _pointers.entries) TouchContact(e.key, e.value),
+      ]),
+      _sessionFingers >= _palmLimit,
+    );
   }
 
   Offset? _centroid() {
@@ -163,6 +215,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
           DateTime.now().difference(_lastActivity!) >
               const Duration(seconds: 2)) {
         _pointers.clear();
+        _publishTrail();
         widget.engine.sendLine('t 0');
         _frameTimer?.cancel();
         _frameTimer = null;
@@ -175,6 +228,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
   void _finishPointer(int id) {
     _lastActivity = DateTime.now();
     if (id >= 0) _pointers.remove(id);
+    _publishTrail();
     if (_pointers.isNotEmpty) {
       if (_raw) _sendFrameNow();
       return;
@@ -245,6 +299,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
     if (first) _beginSession();
     _pointers[e.pointer] = e.localPosition;
     _sessionFingers = math.max(_sessionFingers, _pointers.length);
+    _publishTrail();
     if (_raw) _sendFrameNow();
     _log('down id=${e.pointer} first=$first drag=$_dragHeld '
         'scroll=$_scrolling n=${_pointers.length}');
@@ -294,6 +349,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
     if (prev == null) return;
     final before = _centroid();
     _pointers[e.pointer] = e.localPosition;
+    _publishTrail();
     final after = _centroid();
     if (_raw) _sendFrameNow();
 
@@ -405,10 +461,12 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
     _log('panzoom-start');
     if (_raw) {
       _pointers.clear();
+      _publishTrail();
       _sendFrameNow();
       return;
     }
     _pointers.clear();
+    _publishTrail();
     _scrolling = true;
     _longPress?.cancel();
     _cancelPendingDoubleTap();
@@ -425,6 +483,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
   void _onPanZoomEnd(PointerPanZoomEndEvent e) {
     _log('panzoom-end');
     _pointers.clear();
+    _publishTrail();
     _scrolling = false;
     _longPress?.cancel();
     _cancelPendingDoubleTap();
@@ -444,6 +503,7 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
       return;
     }
     _pointers.remove(e.pointer);
+    _publishTrail();
     if (_pointers.length < 2) {
       _scrolling = false;
     }
@@ -535,6 +595,33 @@ class _TouchpadSurfaceState extends State<TouchpadSurface> {
                     height: 16,
                     color: cs.outlineVariant.withValues(alpha: 0.4),
                   ),
+                ),
+              ),
+
+              // Ghost trail mirroring the desktop's physical pointer. Hide it
+              // while a real touchpad contact is down: the contact trail
+              // already follows the finger, so showing both looks doubled.
+              Positioned.fill(
+                child: ValueListenableBuilder<TouchTrailFrame>(
+                  valueListenable: _physicalTouchFrame,
+                  builder: (context, frame, child) => frame.contacts.isEmpty
+                      ? PhysicalPointerOverlay(engine: widget.engine)
+                      : const SizedBox.shrink(),
+                ),
+              ),
+
+              // Per-finger trails for touches on this app's trackpad.
+              Positioned.fill(
+                child: TouchTrailOverlay(frame: _touchFrame),
+              ),
+
+              // Contacts on the laptop's physical precision touchpad.
+              Positioned.fill(
+                child: TouchTrailOverlay(
+                  frame: _physicalTouchFrame,
+                  badgePrefix: 'fisik ',
+                  minFingersForBadge: 1,
+                  badgeAtBottom: true,
                 ),
               ),
             ],

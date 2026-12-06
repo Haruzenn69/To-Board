@@ -38,6 +38,11 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
   bool _numLock = false;
   StreamSubscription<KeyboardLockState>? _lockSub;
 
+  // Keys currently held on the physical desktop keyboard, mirrored by the
+  // daemon so the on-screen key lights up too.
+  final Set<int> _physical = <int>{};
+  StreamSubscription<PhysicalKeyEvent>? _physicalSub;
+
   static const int _capsCode = 58; // KEY_CAPSLOCK
   static const int _numCode = 69; // KEY_NUMLOCK
 
@@ -106,12 +111,25 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
         _numLock = state.numLock;
       });
     });
+    _physicalSub = widget.engine.physicalKeys.listen((event) {
+      if (!mounted) return;
+      setState(() {
+        if (event.code < 0) {
+          _physical.clear();
+        } else if (event.down) {
+          _physical.add(event.code);
+        } else {
+          _physical.remove(event.code);
+        }
+      });
+    });
     widget.engine.keyboardMode(true);
   }
 
   @override
   void dispose() {
     _lockSub?.cancel();
+    _physicalSub?.cancel();
     for (final code in _held) {
       widget.engine.key(code, false);
     }
@@ -159,6 +177,8 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
                 onSwitch: widget.onSwitch,
                 active: (k.code == _capsCode && _capsLock) ||
                     (k.code == _numCode && _numLock),
+                physicalPressed:
+                    k.code != null && _physical.contains(k.code),
               )),
             ),
         ],
@@ -207,7 +227,7 @@ _KeyCategory _getCategory(KDef def) {
 
 class _Key extends StatefulWidget {
   const _Key(this.def, this.onDown, this.onUp,
-      {this.onSwitch, this.active = false});
+      {this.onSwitch, this.active = false, this.physicalPressed = false});
 
   final KDef def;
   final void Function(int code) onDown;
@@ -216,6 +236,9 @@ class _Key extends StatefulWidget {
 
   /// True for a lock key (Caps/NumLk) whose lock is currently on.
   final bool active;
+
+  /// True while the matching physical desktop key is held down.
+  final bool physicalPressed;
 
   @override
   State<_Key> createState() => _KeyState();
@@ -260,6 +283,7 @@ class _KeyState extends State<_Key> {
     };
 
     final lit = widget.active;
+    final pressed = _pressed || widget.physicalPressed;
 
     return Listener(
       behavior: HitTestBehavior.opaque,
@@ -279,17 +303,17 @@ class _KeyState extends State<_Key> {
         duration: const Duration(milliseconds: 120),
         curve: Curves.easeOutQuad,
         margin: EdgeInsets.only(
-          top: _pressed ? 2.0 : 0.0,
-          bottom: _pressed ? 0.0 : 2.0,
+          top: pressed ? 2.0 : 0.0,
+          bottom: pressed ? 0.0 : 2.0,
         ),
         decoration: BoxDecoration(
-          color: _pressed ? pressedColor : (lit ? cs.primary : baseColor),
+          color: pressed ? pressedColor : (lit ? cs.primary : baseColor),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: _pressed || lit ? cs.primary : borderColor,
+            color: pressed || lit ? cs.primary : borderColor,
             width: lit ? 1.5 : 1.0,
           ),
-          boxShadow: _pressed
+          boxShadow: pressed
               ? [
                   BoxShadow(
                     color: cs.primary.withValues(alpha: 0.5),
@@ -324,7 +348,7 @@ class _KeyState extends State<_Key> {
                   fontWeight: cat == _KeyCategory.accent
                       ? FontWeight.w700
                       : FontWeight.w500,
-                  color: _pressed
+                  color: pressed
                       ? textColor
                       : (lit ? cs.onPrimary : textColor),
                   letterSpacing: 0.2,

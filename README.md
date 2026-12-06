@@ -29,8 +29,21 @@ aplikasi Flutter di HP dan daemon native kecil di laptop.
   Home/End, tombol panah, dua tombol Win, dan blok QWERTY lengkap. Tombol
   **Caps** dan **NumLk** menyala saat lock-nya aktif, dan daemon Windows
   mengirim status lock asli supaya highlight ikut berubah walau kamu menekan
-  Caps/NumLk di keyboard fisik. Di Linux keyboard memakai perangkat virtual
-  terpisah supaya mengetik tidak mengganggu touchpad.
+  Caps/NumLk di keyboard fisik. Di Windows, tombol yang kamu tekan di keyboard
+  fisik juga ikut ter-highlight di app (daemon memantau input dan mengirim
+  `key <kode> <0\|1>`; event hasil injeksi app sendiri diabaikan agar tidak
+  memantul). Di Linux keyboard memakai perangkat virtual terpisah supaya
+  mengetik tidak mengganggu touchpad.
+- **🖱️ Bayangan pointer fisik (Windows).** Saat layar touchpad terbuka,
+  gerakan mouse/touchpad laptop ditampilkan sebagai titik dengan jejak
+  memudar di area trackpad; klik fisik memunculkan ripple. Event yang
+  disuntikkan app sendiri diabaikan supaya tidak memantul.
+- **👆 Jejak jari di trackpad app dan touchpad fisik.** Sentuhan di app
+  meninggalkan jejak per jari dengan warna berbeda, plus badge
+  **“2 jari”/“3 jari”/“PALM”**. Di Windows 11, touchpad presisi laptop juga
+  dibaca lewat Raw Input sehingga jumlah jari dan posisinya tampil sebagai
+  badge **“fisik …”**. Touchpad sintetis milik daemon sengaja diabaikan agar
+  trail app tidak tercermin dobel.
 - **🔌 Jalan lewat USB dan Wi-Fi.** USB cuma butuh `adb reverse` (tanpa IP,
   tanpa port forwarding di router). Wi-Fi/hotspot jalan lewat TCP biasa dengan
   pencarian laptop otomatis di LAN.
@@ -278,8 +291,16 @@ Satu perintah per baris. Koordinat di frame `t` dinormalisasi ke `[0, 1]`;
 | `ping` / `quit` | Cek hidup / matikan |
 
 Baris output: `state ready backend=<name>`, `state lost <reason>`,
-`locks <caps> <num>` (status Caps/Num Lock desktop, `0`/`1`), `err <message>`,
-`pong`.
+`locks <caps> <num>` (status Caps/Num Lock desktop, `0`/`1`),
+`key <kode> <0\|1>` (tombol keyboard fisik ditekan/dilepas, kode evdev;
+`key -1 0` = lepas semua saat sesi baru), `ptr <dx> <dy>` (gerakan pointer
+fisik), `ptrbtn <btn> <0\|1>` (klik pointer fisik),
+`pad <id> <tip> <x> <y>` (kontak touchpad fisik Windows; `x`/`y` 0..1000,
+`tip` 1=menyentuh), `err <message>`, `pong`.
+
+> Catatan privasi: sinkronisasi tombol fisik membuat daemon membaca aktivitas
+> keyboard global di Windows. Daemon hanya mengirimnya saat app terhubung dan
+> mengabaikan event yang ia suntikkan sendiri.
 
 ## 📁 Struktur project
 

@@ -34,6 +34,58 @@ class KeyboardLockState {
   String toString() => 'KeyboardLockState(capsLock: $capsLock, numLock: $numLock)';
 }
 
+/// A physical desktop key press/release mirrored by the daemon. [code] is an
+/// evdev code; a negative code means "release everything" (new session).
+class PhysicalKeyEvent {
+  final int code;
+  final bool down;
+
+  const PhysicalKeyEvent(this.code, this.down);
+
+  @override
+  String toString() => 'PhysicalKeyEvent($code, down: $down)';
+}
+
+enum PhysicalPointerKind { move, button }
+
+/// Physical desktop pointer activity mirrored by the daemon.
+class PhysicalPointerEvent {
+  final PhysicalPointerKind kind;
+  final double dx;
+  final double dy;
+  final int button;
+  final bool down;
+
+  const PhysicalPointerEvent.move(this.dx, this.dy)
+      : kind = PhysicalPointerKind.move,
+        button = 0,
+        down = false;
+
+  const PhysicalPointerEvent.button(this.button, this.down)
+      : kind = PhysicalPointerKind.button,
+        dx = 0,
+        dy = 0;
+
+  @override
+  String toString() => kind == PhysicalPointerKind.move
+      ? 'PhysicalPointerEvent.move($dx, $dy)'
+      : 'PhysicalPointerEvent.button($button, down: $down)';
+}
+
+/// One physical precision-touchpad contact, in normalised 0..1 pad space.
+class PhysicalTouchEvent {
+  const PhysicalTouchEvent(this.id, this.down, this.x, this.y);
+
+  final int id;
+  final bool down;
+  final double x;
+  final double y;
+
+  @override
+  String toString() =>
+      'PhysicalTouchEvent($id, down: $down, x: $x, y: $y)';
+}
+
 /// Abstraction over the two ways the app talks to the input daemon:
 /// a local helper subprocess (desktop) or a TCP connection (phone / remote).
 abstract class InputTransport {
@@ -41,6 +93,15 @@ abstract class InputTransport {
 
   /// Called for every `locks <caps> <num>` line from the daemon.
   void Function(KeyboardLockState state)? onLocks;
+
+  /// Called for every `key <code> <0|1>` line from the daemon.
+  void Function(PhysicalKeyEvent event)? onPhysicalKey;
+
+  /// Called for every `ptr ...` / `ptrbtn ...` line from the daemon.
+  void Function(PhysicalPointerEvent event)? onPhysicalPointer;
+
+  /// Called for every `pad <id> <tip> <x> <y>` precision-touchpad contact.
+  void Function(PhysicalTouchEvent event)? onPhysicalTouch;
 
   Future<void> start();
   Future<void> stop();
@@ -63,6 +124,15 @@ class _LocalProcessTransport implements InputTransport {
 
   @override
   void Function(KeyboardLockState state)? onLocks;
+
+  @override
+  void Function(PhysicalKeyEvent event)? onPhysicalKey;
+
+  @override
+  void Function(PhysicalPointerEvent event)? onPhysicalPointer;
+
+  @override
+  void Function(PhysicalTouchEvent event)? onPhysicalTouch;
 
   @override
   Stream<EngineState> get states => _states.stream;
@@ -160,6 +230,21 @@ class _LocalProcessTransport implements InputTransport {
       onLocks?.call(locks);
       return;
     }
+    final key = _parsePhysicalKeyLine(line);
+    if (key != null) {
+      onPhysicalKey?.call(key);
+      return;
+    }
+    final ptr = _parsePointerLine(line);
+    if (ptr != null) {
+      onPhysicalPointer?.call(ptr);
+      return;
+    }
+    final pad = _parsePhysicalTouchLine(line);
+    if (pad != null) {
+      onPhysicalTouch?.call(pad);
+      return;
+    }
     final state = _parseStateLine(line);
     if (state != null) {
       _emit(state.phase, backend: state.backend, message: state.message);
@@ -210,6 +295,15 @@ class _SocketTransport implements InputTransport {
 
   @override
   void Function(KeyboardLockState state)? onLocks;
+
+  @override
+  void Function(PhysicalKeyEvent event)? onPhysicalKey;
+
+  @override
+  void Function(PhysicalPointerEvent event)? onPhysicalPointer;
+
+  @override
+  void Function(PhysicalTouchEvent event)? onPhysicalTouch;
 
   /// A silently dropped Wi-Fi/USB link (no FIN/RST) can leave the socket open
   /// forever and the UI stuck on "Connected". Ping the daemon and mark the
@@ -298,6 +392,21 @@ class _SocketTransport implements InputTransport {
       onLocks?.call(locks);
       return;
     }
+    final key = _parsePhysicalKeyLine(line);
+    if (key != null) {
+      onPhysicalKey?.call(key);
+      return;
+    }
+    final ptr = _parsePointerLine(line);
+    if (ptr != null) {
+      onPhysicalPointer?.call(ptr);
+      return;
+    }
+    final pad = _parsePhysicalTouchLine(line);
+    if (pad != null) {
+      onPhysicalTouch?.call(pad);
+      return;
+    }
     final state = _parseStateLine(line);
     if (state != null) {
       _emit(state.phase, backend: state.backend, message: state.message);
@@ -358,6 +467,54 @@ KeyboardLockState? _parseLocksLine(String line) {
   );
 }
 
+/// "key 30 1" -> physical A pressed; "key -1 0" -> release all.
+PhysicalKeyEvent? _parsePhysicalKeyLine(String line) {
+  if (!line.startsWith('key ')) return null;
+  final parts = line.substring(4).trim().split(RegExp(r'[\s,]+'));
+  if (parts.length < 2) return null;
+  final code = int.tryParse(parts[0]);
+  if (code == null) return null;
+  return PhysicalKeyEvent(code, parts[1] == '1');
+}
+
+/// `ptr <dx> <dy>` (movement) or `ptrbtn <btn> <0|1>` (button).
+PhysicalPointerEvent? _parsePointerLine(String line) {
+  if (line.startsWith('ptrbtn ')) {
+    final parts = line.substring(7).trim().split(RegExp(r'[\s,]+'));
+    if (parts.length < 2) return null;
+    final btn = int.tryParse(parts[0]);
+    if (btn == null) return null;
+    return PhysicalPointerEvent.button(btn, parts[1] == '1');
+  }
+  if (line.startsWith('ptr ')) {
+    final parts = line.substring(4).trim().split(RegExp(r'[\s,]+'));
+    if (parts.length < 2) return null;
+    final dx = double.tryParse(parts[0]);
+    final dy = double.tryParse(parts[1]);
+    if (dx == null || dy == null) return null;
+    return PhysicalPointerEvent.move(dx, dy);
+  }
+  return null;
+}
+
+/// `pad <id> <tip> <x> <y>` where x/y are 0..1000 across the physical pad.
+PhysicalTouchEvent? _parsePhysicalTouchLine(String line) {
+  if (!line.startsWith('pad ')) return null;
+  final parts = line.substring(4).trim().split(RegExp(r'[\s,]+'));
+  if (parts.length < 4) return null;
+  final id = int.tryParse(parts[0]);
+  final x = int.tryParse(parts[2]);
+  final y = int.tryParse(parts[3]);
+  if (id == null || x == null || y == null) return null;
+  if (id < 0 || id > 15) return null;
+  return PhysicalTouchEvent(
+    id,
+    parts[1] == '1',
+    (x.clamp(0, 1000)) / 1000,
+    (y.clamp(0, 1000)) / 1000,
+  );
+}
+
 /// Parse one daemon `state ...` line into an [EngineState]. Shared by both
 /// transports so the protocol stays decoded in exactly one place.
 EngineState? _parseStateLine(String line) {
@@ -388,6 +545,12 @@ class TouchpadEngine {
       StreamController<EngineState>.broadcast();
   final StreamController<KeyboardLockState> _locks =
       StreamController<KeyboardLockState>.broadcast();
+  final StreamController<PhysicalKeyEvent> _physicalKeys =
+      StreamController<PhysicalKeyEvent>.broadcast();
+  final StreamController<PhysicalPointerEvent> _physicalPointer =
+      StreamController<PhysicalPointerEvent>.broadcast();
+  final StreamController<PhysicalTouchEvent> _physicalTouch =
+      StreamController<PhysicalTouchEvent>.broadcast();
   InputTransport? _transport;
   StreamSubscription<EngineState>? _sub;
   EnginePhase _phase = EnginePhase.starting;
@@ -408,12 +571,25 @@ class TouchpadEngine {
   bool get numLock => _numLock;
   Stream<KeyboardLockState> get locks => _locks.stream;
 
+  /// Physical desktop key presses/releases, for mirroring the highlights.
+  Stream<PhysicalKeyEvent> get physicalKeys => _physicalKeys.stream;
+
+  /// Physical desktop pointer movement/buttons, for the cursor trail.
+  Stream<PhysicalPointerEvent> get physicalPointer =>
+      _physicalPointer.stream;
+
+  /// Physical precision-touchpad contacts, for finger-count trails.
+  Stream<PhysicalTouchEvent> get physicalTouch => _physicalTouch.stream;
+
   Future<void> start() async {
     final t = remote
         ? _SocketTransport(host: host!, port: port!)
         : _LocalProcessTransport(helperPath: _helperPath);
     _transport = t;
     t.onLocks = _onLocks;
+    t.onPhysicalKey = _onPhysicalKey;
+    t.onPhysicalPointer = _onPhysicalPointer;
+    t.onPhysicalTouch = _onPhysicalTouch;
     _sub = t.states.listen(_onState);
     await t.start();
   }
@@ -466,6 +642,24 @@ class TouchpadEngine {
     _onLocks(KeyboardLockState(capsLock: capsLock, numLock: numLock));
   }
 
+  void _onPhysicalKey(PhysicalKeyEvent event) {
+    if (!_physicalKeys.isClosed) {
+      _physicalKeys.add(event);
+    }
+  }
+
+  void _onPhysicalPointer(PhysicalPointerEvent event) {
+    if (!_physicalPointer.isClosed) {
+      _physicalPointer.add(event);
+    }
+  }
+
+  void _onPhysicalTouch(PhysicalTouchEvent event) {
+    if (!_physicalTouch.isClosed) {
+      _physicalTouch.add(event);
+    }
+  }
+
   void sendLine(String line) => _transport?.send(line);
 
   String _f(double v) => v.toStringAsFixed(2);
@@ -504,6 +698,9 @@ class TouchpadEngine {
   void keyboardMode(bool on) => sendLine('kb ${on ? 1 : 0}');
 
   void dispose() {
+    _physicalTouch.close();
+    _physicalPointer.close();
+    _physicalKeys.close();
     _locks.close();
     _states.close();
   }

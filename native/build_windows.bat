@@ -11,7 +11,7 @@ if exist "C:\msys64\mingw64\bin" set "PATH=C:\msys64\mingw64\bin;%PATH%"
 
 if not exist "%~dp0build" mkdir "%~dp0build"
 echo CC=%GCC%
-"%GCC%" -O2 -Wall -Wextra -std=gnu11 -o "%~dp0build\touchpad-helper.exe" "%~dp0win_helper.c" -lws2_32 -lshell32
+"%GCC%" -O2 -Wall -Wextra -std=gnu11 -o "%~dp0build\touchpad-helper.exe" "%~dp0win_helper.c" -lws2_32 -lshell32 -lhid
 if errorlevel 1 goto :fail
 
 echo.

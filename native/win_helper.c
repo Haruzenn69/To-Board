@@ -23,6 +23,11 @@
  * Output:
  *   state ready backend=win32-touchpad   (Windows 11 native precision pad)
  *   state ready backend=win32            (SendInput synthetic fallback)
+ *   locks <caps> <num>                   (desktop lock LEDs, 0/1)
+ *   key <evdev> <0|1>                    (physical key press/release mirror)
+ *   key -1 0                             (release all mirrored keys)
+ *   ptr <dx> <dy>                        (physical pointer movement mirror)
+ *   ptrbtn <btn> <0|1>                   (physical mouse button mirror)
  *   err <message>
  *   pong
  *
@@ -60,6 +65,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <mstcpip.h>
+#include <hidsdi.h>
+#include <hidusage.h>
+#include <hidpi.h>
 
 #include <conio.h>
 #include <fcntl.h>
@@ -140,6 +148,10 @@ static wchar_t g_tray_tip[128];
 
 /* ------------------------------------------------------------- output */
 
+/* Replies come from the server loop and (for physical-key mirroring) the
+ * keyboard hook thread, so serialise whole lines to avoid interleaving. */
+static CRITICAL_SECTION g_out_cs;
+
 static void
 out_write(const char *buf, size_t n)
 {
@@ -163,9 +175,497 @@ reply(const char *fmt, ...)
     if (n > 0) {
         if ((size_t)n >= sizeof buf)
             n = (int)(sizeof buf) - 1;
+        EnterCriticalSection(&g_out_cs);
         out_write(buf, (size_t)n);
         out_write("\n", 1);
+        LeaveCriticalSection(&g_out_cs);
     }
+}
+
+/* ------------------------------------- physical keyboard mirroring (win) */
+
+/* Only forward real (non-injected) key activity, and only while a client is
+ * connected. g_key_down tracks what the app currently shows as pressed so
+ * auto-repeat does not spam the link, and it is cleared per session. */
+static int g_key_active = 0;
+static unsigned char g_key_down[256];
+
+/* Physical pointer accumulator. Movement is coalesced to ~60 Hz and then
+ * mirrored as small relative deltas so the app can draw a cursor trail. */
+static int g_ptr_dx = 0;
+static int g_ptr_dy = 0;
+static DWORD g_ptr_last_ms = 0;
+static POINT g_ptr_last_pt;
+static int g_ptr_have_last = 0;
+
+static void
+ptr_flush_locked(void)
+{
+    if (g_ptr_dx == 0 && g_ptr_dy == 0)
+        return;
+    char line[48];
+    int n = snprintf(line, sizeof line, "ptr %d %d\n", g_ptr_dx, g_ptr_dy);
+    if (n > 0)
+        out_write(line, (size_t)n);
+    g_ptr_dx = 0;
+    g_ptr_dy = 0;
+}
+
+/* Physical precision-touchpad contacts. Windows delivers raw HID reports to
+ * a RIDEV_INPUTSINK window even while another app is focused; each report is
+ * one PTP contact with id, tip switch and absolute X/Y. */
+static PHIDP_PREPARSED_DATA g_pad_pp = NULL;
+static HIDP_CAPS g_pad_caps;
+static HANDLE g_pad_dev = NULL;
+static HANDLE g_pad_ignored = NULL;
+static ULONG g_pad_xmin = 0, g_pad_xmax = 1;
+static ULONG g_pad_ymin = 0, g_pad_ymax = 1;
+static int g_pad_ready = 0;
+static int g_pad_dbg = 0;
+static int g_pad_last_valid[16];
+static int g_pad_last_tip[16];
+static int g_pad_last_x[16];
+static int g_pad_last_y[16];
+static HWND g_pad_hwnd = NULL;
+
+static void
+pad_reset(void)
+{
+    g_pad_dbg = 0;
+    memset(g_pad_last_valid, 0, sizeof g_pad_last_valid);
+}
+
+static void
+keysync_session_begin(void)
+{
+    EnterCriticalSection(&g_out_cs);
+    memset(g_key_down, 0, sizeof g_key_down);
+    g_ptr_dx = 0;
+    g_ptr_dy = 0;
+    g_ptr_last_ms = 0;
+    g_ptr_have_last = 0;
+    pad_reset();
+    g_key_active = 1;
+    out_write("key -1 0\n", 9);
+    LeaveCriticalSection(&g_out_cs);
+}
+
+static void
+keysync_session_end(void)
+{
+    EnterCriticalSection(&g_out_cs);
+    g_key_active = 0;
+    LeaveCriticalSection(&g_out_cs);
+}
+
+static void
+pad_value_range(USAGE page, USAGE usage, ULONG *lo, ULONG *hi)
+{
+    USHORT n = g_pad_caps.NumberInputValueCaps;
+    if (n == 0)
+        return;
+    HIDP_VALUE_CAPS *caps = (HIDP_VALUE_CAPS*)calloc(n, sizeof *caps);
+    if (caps == NULL)
+        return;
+    if (HidP_GetValueCaps(HidP_Input, caps, &n, g_pad_pp) ==
+        HIDP_STATUS_SUCCESS) {
+        for (USHORT i = 0; i < n; i++) {
+            USAGE u = caps[i].IsRange ? caps[i].Range.UsageMin
+                                      : caps[i].NotRange.Usage;
+            if (caps[i].UsagePage == page && u == usage) {
+                *lo = (ULONG)caps[i].LogicalMin;
+                *hi = (ULONG)caps[i].LogicalMax;
+                break;
+            }
+        }
+    }
+    free(caps);
+}
+
+static int
+pad_prepare(HANDLE dev)
+{
+    if (g_pad_pp != NULL) {
+        free(g_pad_pp);
+        g_pad_pp = NULL;
+    }
+    g_pad_ready = 0;
+    g_pad_dev = dev;
+
+    UINT psz = 0;
+    GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, NULL, &psz);
+    if (psz == 0)
+        return 0;
+    g_pad_pp = (PHIDP_PREPARSED_DATA)malloc(psz);
+    if (g_pad_pp == NULL)
+        return 0;
+    if (GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, g_pad_pp, &psz) ==
+        (UINT)-1) {
+        free(g_pad_pp);
+        g_pad_pp = NULL;
+        return 0;
+    }
+    if (HidP_GetCaps(g_pad_pp, &g_pad_caps) != HIDP_STATUS_SUCCESS) {
+        free(g_pad_pp);
+        g_pad_pp = NULL;
+        return 0;
+    }
+
+    g_pad_xmin = 0;
+    g_pad_xmax = 1;
+    g_pad_ymin = 0;
+    g_pad_ymax = 1;
+    pad_value_range(0x01, 0x30, &g_pad_xmin, &g_pad_xmax);
+    pad_value_range(0x01, 0x31, &g_pad_ymin, &g_pad_ymax);
+    if (g_pad_xmax <= g_pad_xmin)
+        g_pad_xmax = g_pad_xmin + 1;
+    if (g_pad_ymax <= g_pad_ymin)
+        g_pad_ymax = g_pad_ymin + 1;
+    /* Raw Input also reports the synthetic precision touchpad this helper
+     * injects into. Its logical range is exactly 9999x5999 himetric, so
+     * mirroring it back would duplicate every app touch as a "physical"
+     * contact. Ignore that device and keep only real hardware. */
+    if (g_pad_xmax == 9999 && g_pad_ymax == 5999) {
+        free(g_pad_pp);
+        g_pad_pp = NULL;
+        g_pad_ignored = dev;
+        fprintf(stderr, "[helper] raw touchpad: ignoring synthetic device\n");
+        return 0;
+    }
+    g_pad_ready = 1;
+    fprintf(stderr, "[helper] raw touchpad %lux%lu\n", g_pad_xmax, g_pad_ymax);
+    return 1;
+}
+
+static int
+pad_clamp1000(long v, ULONG lo, ULONG hi)
+{
+    long span = (long)(hi - lo);
+    long n = span > 0 ? (v - (long)lo) * 1000 / span : 0;
+    if (n < 0)
+        n = 0;
+    if (n > 1000)
+        n = 1000;
+    return (int)n;
+}
+
+static void
+pad_report(RAWINPUT *raw)
+{
+    if (!g_key_active)
+        return;
+    if (raw->header.hDevice == g_pad_ignored)
+        return;
+    if (raw->header.hDevice != g_pad_dev && !pad_prepare(raw->header.hDevice))
+        return;
+    if (!g_pad_ready)
+        return;
+
+    PCHAR rep = (PCHAR)raw->data.hid.bRawData;
+    ULONG len = raw->data.hid.dwSizeHid;
+    if (len < 2)
+        return;
+
+    ULONG id = 0, x = 0, y = 0;
+    if (HidP_GetUsageValue(HidP_Input, 0x0D, 0, 0x51, &id, g_pad_pp, rep,
+                           len) != HIDP_STATUS_SUCCESS)
+        return;
+    if (HidP_GetUsageValue(HidP_Input, 0x01, 0, 0x30, &x, g_pad_pp, rep,
+                           len) != HIDP_STATUS_SUCCESS)
+        return;
+    if (HidP_GetUsageValue(HidP_Input, 0x01, 0, 0x31, &y, g_pad_pp, rep,
+                           len) != HIDP_STATUS_SUCCESS)
+        return;
+    if (id > 15)
+        return;
+
+    int tip = 0;
+    USAGE usages[32];
+    ULONG n = 32;
+    if (HidP_GetUsages(HidP_Input, 0x0D, 0, usages, &n, g_pad_pp, rep,
+                       len) == HIDP_STATUS_SUCCESS) {
+        for (ULONG i = 0; i < n; i++) {
+            if (usages[i] == 0x42) {
+                tip = 1;
+                break;
+            }
+        }
+    }
+
+    int nx = pad_clamp1000((long)x, g_pad_xmin, g_pad_xmax);
+    int ny = pad_clamp1000((long)y, g_pad_ymin, g_pad_ymax);
+    ULONG count = 0;
+    HidP_GetUsageValue(HidP_Input, 0x0D, 0, 0x54, &count, g_pad_pp, rep, len);
+    if (g_pad_dbg < 120) {
+        fprintf(stderr,
+                "[pad] id=%lu tip=%d x=%lu y=%lu -> %d,%d count=%lu len=%lu\n",
+                (unsigned long)id, tip, (unsigned long)x, (unsigned long)y, nx,
+                ny, (unsigned long)count, (unsigned long)len);
+        g_pad_dbg++;
+    }
+    if (g_pad_last_valid[id] && g_pad_last_tip[id] == tip &&
+        g_pad_last_x[id] == nx && g_pad_last_y[id] == ny)
+        return;
+    g_pad_last_valid[id] = 1;
+    g_pad_last_tip[id] = tip;
+    g_pad_last_x[id] = nx;
+    g_pad_last_y[id] = ny;
+
+    char line[64];
+    int l = snprintf(line, sizeof line, "pad %lu %d %d %d\n", id, tip, nx, ny);
+    if (l <= 0)
+        return;
+    EnterCriticalSection(&g_out_cs);
+    out_write(line, (size_t)l);
+    LeaveCriticalSection(&g_out_cs);
+}
+
+static LRESULT CALLBACK
+pad_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INPUT) {
+        UINT size = 0;
+        GetRawInputData((HRAWINPUT)lp, RID_INPUT, NULL, &size,
+                        sizeof(RAWINPUTHEADER));
+        if (size > 0 && size < 2048) {
+            BYTE buf[2048];
+            if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, buf, &size,
+                                sizeof(RAWINPUTHEADER)) == size) {
+                RAWINPUT *raw = (RAWINPUT*)buf;
+                if (raw->header.dwType == RIM_TYPEHID) {
+                    RID_DEVICE_INFO di;
+                    memset(&di, 0, sizeof di);
+                    di.cbSize = sizeof di;
+                    UINT dl = sizeof di;
+                    GetRawInputDeviceInfoW(raw->header.hDevice,
+                                           RIDI_DEVICEINFO, &di, &dl);
+                    if (di.hid.usUsagePage == 0x0D &&
+                        di.hid.usUsage == 0x05)
+                        pad_report(raw);
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void
+pad_start(void)
+{
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = pad_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"ToBoardPadRaw";
+    RegisterClassW(&wc);
+    g_pad_hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                 wc.lpszClassName, L"ToBoardPadRaw", 0, 0, 0,
+                                 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    if (g_pad_hwnd == NULL) {
+        fprintf(stderr, "[helper] raw touchpad window failed %lu\n",
+                GetLastError());
+        return;
+    }
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x0D;
+    rid.usUsage = 0x05;
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = g_pad_hwnd;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
+        fprintf(stderr, "[helper] raw touchpad register failed %lu\n",
+                GetLastError());
+}
+
+/* Map a Windows scan code (set 1) to a Linux evdev key code. For the main
+ * block the two are numerically identical, which is exactly what the app's
+ * keyboard uses; only the E0-extended cursor/modifier cluster differs. */
+static int
+evdev_from_hook(DWORD vk, DWORD scan, DWORD flags)
+{
+    /* Keypad keys share scan codes with navigation keys; the app has no
+     * keypad, so ignore them rather than mis-highlighting arrows/Home. */
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        return -1;
+    if (vk == VK_MULTIPLY || vk == VK_ADD || vk == VK_SUBTRACT ||
+        vk == VK_DECIMAL || vk == VK_DIVIDE)
+        return -1;
+
+    if (flags & LLKHF_EXTENDED) {
+        switch (scan) {
+        case 0x1D: return 97;  /* Right Ctrl */
+        case 0x38: return 100; /* Right Alt */
+        case 0x37: return 99;  /* Print Screen */
+        case 0x47: return 102; /* Home */
+        case 0x48: return 103; /* Up */
+        case 0x49: return 104; /* Page Up */
+        case 0x4B: return 105; /* Left */
+        case 0x4D: return 106; /* Right */
+        case 0x4F: return 107; /* End */
+        case 0x50: return 108; /* Down */
+        case 0x51: return 109; /* Page Down */
+        case 0x52: return 110; /* Insert */
+        case 0x53: return 111; /* Delete */
+        case 0x5B: return 125; /* Left Win */
+        case 0x5C: return 126; /* Right Win */
+        default:   return -1;
+        }
+    }
+
+    switch (scan) {
+    case 0x01: return 1;   /* Esc */
+    case 0x02 ... 0x0D: return (int)scan; /* 1..0, minus, equals */
+    case 0x0E: return 14;  /* Backspace */
+    case 0x0F: return 15;  /* Tab */
+    case 0x10 ... 0x19: return (int)scan; /* Q..P */
+    case 0x1A: return 26;  /* [ */
+    case 0x1B: return 27;  /* ] */
+    case 0x1C: return 28;  /* Enter */
+    case 0x1D: return 29;  /* Left Ctrl */
+    case 0x1E ... 0x26: return (int)scan; /* A..L */
+    case 0x27: return 39;  /* ; */
+    case 0x28: return 40;  /* ' */
+    case 0x29: return 41;  /* ` */
+    case 0x2A: return 42;  /* Left Shift */
+    case 0x2B: return 43;  /* \ */
+    case 0x2C ... 0x32: return (int)scan; /* Z..M */
+    case 0x33: return 51;  /* , */
+    case 0x34: return 52;  /* . */
+    case 0x35: return 53;  /* / */
+    case 0x36: return 54;  /* Right Shift */
+    case 0x38: return 56;  /* Left Alt */
+    case 0x39: return 57;  /* Space */
+    case 0x3A: return 58;  /* Caps Lock */
+    case 0x3B ... 0x44: return (int)scan; /* F1..F10 */
+    case 0x45: return 69;  /* Num Lock */
+    case 0x46: return 70;  /* Scroll Lock */
+    case 0x57: return 87;  /* F11 */
+    case 0x58: return 88;  /* F12 */
+    default:   return -1;
+    }
+}
+
+static LRESULT CALLBACK
+key_hook_proc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION) {
+        KBDLLHOOKSTRUCT *k = (KBDLLHOOKSTRUCT *)lParam;
+        if (!(k->flags & LLKHF_INJECTED)) {
+            int code = evdev_from_hook(k->vkCode, k->scanCode, k->flags);
+            if (code > 0 && code < 256) {
+                int down = (k->flags & LLKHF_UP) ? 0 : 1;
+                EnterCriticalSection(&g_out_cs);
+                if (g_key_active && g_key_down[code] != down) {
+                    char line[32];
+                    int n = snprintf(line, sizeof line, "key %d %d\n",
+                                     code, down);
+                    if (n > 0)
+                        out_write(line, (size_t)n);
+                    g_key_down[code] = (unsigned char)down;
+                }
+                LeaveCriticalSection(&g_out_cs);
+            }
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+static LRESULT CALLBACK
+mouse_hook_proc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION) {
+        MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT *)lParam;
+        if (!(m->flags & LLMHF_INJECTED)) {
+            if (wParam == WM_MOUSEMOVE) {
+                EnterCriticalSection(&g_out_cs);
+                if (g_key_active) {
+                    if (!g_ptr_have_last) {
+                        g_ptr_last_pt = m->pt;
+                        g_ptr_have_last = 1;
+                    } else {
+                        int dx = (int)(m->pt.x - g_ptr_last_pt.x);
+                        int dy = (int)(m->pt.y - g_ptr_last_pt.y);
+                        g_ptr_last_pt = m->pt;
+                        if (dx != 0 || dy != 0) {
+                            g_ptr_dx += dx;
+                            g_ptr_dy += dy;
+                            DWORD now = GetTickCount();
+                            if (now - g_ptr_last_ms >= 15 ||
+                                abs(g_ptr_dx) >= 12 || abs(g_ptr_dy) >= 12) {
+                                ptr_flush_locked();
+                                g_ptr_last_ms = now;
+                            }
+                        }
+                    }
+                }
+                LeaveCriticalSection(&g_out_cs);
+            } else {
+                int down = -1, btn = 0;
+                switch (wParam) {
+                case WM_LBUTTONDOWN: down = 1; btn = 1; break;
+                case WM_LBUTTONUP:   down = 0; btn = 1; break;
+                case WM_MBUTTONDOWN: down = 1; btn = 2; break;
+                case WM_MBUTTONUP:   down = 0; btn = 2; break;
+                case WM_RBUTTONDOWN: down = 1; btn = 3; break;
+                case WM_RBUTTONUP:   down = 0; btn = 3; break;
+                case WM_XBUTTONDOWN:
+                    down = 1;
+                    btn = (HIWORD(m->mouseData) == XBUTTON1) ? 4 : 5;
+                    break;
+                case WM_XBUTTONUP:
+                    down = 0;
+                    btn = (HIWORD(m->mouseData) == XBUTTON1) ? 4 : 5;
+                    break;
+                default:
+                    break;
+                }
+                if (btn != 0) {
+                    EnterCriticalSection(&g_out_cs);
+                    if (g_key_active) {
+                        ptr_flush_locked();
+                        char line[40];
+                        int n = snprintf(line, sizeof line, "ptrbtn %d %d\n",
+                                         btn, down);
+                        if (n > 0)
+                            out_write(line, (size_t)n);
+                    }
+                    LeaveCriticalSection(&g_out_cs);
+                }
+            }
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+static DWORD WINAPI
+keysync_thread(LPVOID arg)
+{
+    (void)arg;
+    HHOOK key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, key_hook_proc,
+                                       GetModuleHandleW(NULL), 0);
+    HHOOK mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook_proc,
+                                         GetModuleHandleW(NULL), 0);
+    if (key_hook == NULL && mouse_hook == NULL)
+        return 0;
+    pad_start();
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (key_hook != NULL)
+        UnhookWindowsHookEx(key_hook);
+    if (mouse_hook != NULL)
+        UnhookWindowsHookEx(mouse_hook);
+    return 0;
+}
+
+static void
+keysync_start(void)
+{
+    HANDLE h = CreateThread(NULL, 0, keysync_thread, NULL, 0, NULL);
+    if (h != NULL)
+        CloseHandle(h);
 }
 
 static void
@@ -1272,6 +1772,7 @@ tray_stop(void)
 int
 main(int argc, char **argv)
 {
+    InitializeCriticalSection(&g_out_cs);
     hide_console_if_owned();
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -1312,13 +1813,18 @@ main(int argc, char **argv)
         fprintf(stderr, "note: synthetic precision touchpad unavailable; "
                         "using SendInput backend (backend=win32)\n");
 
+    /* Mirror physical keyboard activity to whichever app is connected. */
+    keysync_start();
+
     if (listen_sock == INVALID_SOCKET) {
         /* Local helper: raw stdin/stdout. SendInput is always available, so
          * announce ready straight away. */
         last_caps_lock = last_num_lock = -1;
         reply("state ready backend=%s", backend);
         poll_locks();
+        keysync_session_begin();
         serve();
+        keysync_session_end();
         reply("state lost stdin-closed");
     } else {
         tray_start(host, pnum);
@@ -1385,7 +1891,9 @@ main(int argc, char **argv)
             last_caps_lock = last_num_lock = -1;
             reply("state ready backend=%s", backend);
             poll_locks();
+            keysync_session_begin();
             serve();
+            keysync_session_end();
             closesocket(cs);
             use_sock = false;
             out_sock = INVALID_SOCKET;

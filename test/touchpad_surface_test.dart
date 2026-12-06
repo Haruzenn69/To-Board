@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -11,6 +13,12 @@ class _FakeEngine extends TouchpadEngine {
 
   @override
   bool get wantsRawTouch => raw;
+
+  final StreamController<PhysicalTouchEvent> padController =
+      StreamController<PhysicalTouchEvent>.broadcast();
+
+  @override
+  Stream<PhysicalTouchEvent> get physicalTouch => padController.stream;
 
   final List<String> sent = <String>[];
 
@@ -33,6 +41,61 @@ void main() {
     t.binding.handlePointerEvent(
         PointerUpEvent(pointer: id, position: pos));
   }
+
+  testWidgets('touch trails badge shows finger count and palm', (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(MaterialApp(
+        home: Scaffold(body: TouchpadSurface(engine: e))));
+
+    await down(t, 1, const Offset(200, 300));
+    await down(t, 2, const Offset(220, 300));
+    await t.pump();
+    expect(find.text('2 jari'), findsOneWidget);
+
+    await down(t, 3, const Offset(240, 300));
+    await t.pump();
+    expect(find.text('3 jari'), findsOneWidget);
+
+    await down(t, 4, const Offset(260, 300));
+    await down(t, 5, const Offset(280, 300));
+    await t.pump();
+    expect(find.text('PALM'), findsOneWidget);
+
+    await up(t, 1, const Offset(200, 300));
+    await up(t, 2, const Offset(220, 300));
+    await up(t, 3, const Offset(240, 300));
+    await up(t, 4, const Offset(260, 300));
+    await up(t, 5, const Offset(280, 300));
+    await t.pump(const Duration(milliseconds: 1000));
+    expect(find.text('PALM'), findsNothing);
+  });
+
+  testWidgets('physical touchpad contacts show finger count', (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(MaterialApp(
+        home: Scaffold(body: TouchpadSurface(engine: e))));
+
+    e.padController.add(const PhysicalTouchEvent(0, true, 0.2, 0.3));
+    e.padController.add(const PhysicalTouchEvent(1, true, 0.4, 0.5));
+    await t.pump();
+    expect(find.text('fisik 2 jari'), findsOneWidget);
+
+    e.padController.add(const PhysicalTouchEvent(2, true, 0.6, 0.7));
+    await t.pump();
+    expect(find.text('fisik 3 jari'), findsOneWidget);
+
+    e.padController.add(const PhysicalTouchEvent(3, true, 0.3, 0.4));
+    e.padController.add(const PhysicalTouchEvent(4, true, 0.5, 0.6));
+    await t.pump();
+    expect(find.text('fisik PALM'), findsOneWidget);
+
+    for (var id = 0; id < 5; id++) {
+      e.padController
+          .add(PhysicalTouchEvent(id, false, 0.5, 0.5));
+    }
+    await t.pump(const Duration(milliseconds: 1000));
+    expect(find.text('fisik PALM'), findsNothing);
+  });
 
   testWidgets('single quick tap sends left click', (t) async {
     final e = _FakeEngine();

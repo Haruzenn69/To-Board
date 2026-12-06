@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -8,6 +10,12 @@ class _FakeEngine extends TouchpadEngine {
   @override
   bool get wantsRawTouch => false;
   final List<String> sent = <String>[];
+  final StreamController<PhysicalKeyEvent> _physical =
+      StreamController<PhysicalKeyEvent>.broadcast();
+  @override
+  Stream<PhysicalKeyEvent> get physicalKeys => _physical.stream;
+  void emitPhysical(int code, bool down) =>
+      _physical.add(PhysicalKeyEvent(code, down));
   @override
   void sendLine(String line) => sent.add(line);
 }
@@ -145,6 +153,41 @@ void main() {
 
     // Enter must look like a regular key now, not the old accent color.
     expect(face('Enter'), face('A'));
+  });
+
+  testWidgets('physical desktop keys highlight the matching on-screen key',
+      (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(MaterialApp(
+        home: Scaffold(body: KeyboardSurface(engine: e))));
+    await t.pumpAndSettle();
+
+    Color? face(String label) {
+      final box = t.widget<AnimatedContainer>(find
+          .ancestor(
+              of: find.text(label),
+              matching: find.byType(AnimatedContainer))
+          .first);
+      return (box.decoration! as BoxDecoration).color;
+    }
+
+    final normal = face('A');
+
+    e.emitPhysical(30, true);
+    await t.pumpAndSettle();
+    expect(face('A'), isNot(normal));
+
+    e.emitPhysical(30, false);
+    await t.pumpAndSettle();
+    expect(face('A'), normal);
+
+    // A session reset clears any stale highlight.
+    e.emitPhysical(30, true);
+    await t.pumpAndSettle();
+    expect(face('A'), isNot(normal));
+    e.emitPhysical(-1, false);
+    await t.pumpAndSettle();
+    expect(face('A'), normal);
   });
 
   testWidgets('unmounting releases any held keys before kb 0', (t) async {
