@@ -49,10 +49,21 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
   static final List<List<KDef>> _rows = [
     [
       _d('Esc', 1),
-      _d('F1', 59), _d('F2', 60), _d('F3', 61), _d('F4', 62),
-      _d('F5', 63), _d('F6', 64), _d('F7', 65), _d('F8', 66),
-      _d('F9', 67), _d('F10', 68), _d('F11', 87), _d('F12', 88),
-      _d('PrtSc', 99), _d('NumLk', 69), _d('Del', 111),
+      _d('F1', 59),
+      _d('F2', 60),
+      _d('F3', 61),
+      _d('F4', 62),
+      _d('F5', 63),
+      _d('F6', 64),
+      _d('F7', 65),
+      _d('F8', 66),
+      _d('F9', 67),
+      _d('F10', 68),
+      _d('F11', 87),
+      _d('F12', 88),
+      _d('PrtSc', 99),
+      _d('NumLk', 69),
+      _d('Del', 111),
     ],
     [
       _d('`', 41), _d('1', 2), _d('2', 3), _d('3', 4), _d('4', 5),
@@ -63,16 +74,33 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
     ],
     [
       _d('Tab', 15, 1.5),
-      _d('Q', 16), _d('W', 17), _d('E', 18), _d('R', 19), _d('T', 20),
-      _d('Y', 21), _d('U', 22), _d('I', 23), _d('O', 24), _d('P', 25),
-      _d('[', 26), _d(']', 27),
+      _d('Q', 16),
+      _d('W', 17),
+      _d('E', 18),
+      _d('R', 19),
+      _d('T', 20),
+      _d('Y', 21),
+      _d('U', 22),
+      _d('I', 23),
+      _d('O', 24),
+      _d('P', 25),
+      _d('[', 26),
+      _d(']', 27),
       _d('\\', 43, 1.5),
       _d('PgDn', 109),
     ],
     [
       _d('Caps', 58, 1.75),
-      _d('A', 30), _d('S', 31), _d('D', 32), _d('F', 33), _d('G', 34),
-      _d('H', 35), _d('J', 36), _d('K', 37), _d('L', 38), _d(';', 39),
+      _d('A', 30),
+      _d('S', 31),
+      _d('D', 32),
+      _d('F', 33),
+      _d('G', 34),
+      _d('H', 35),
+      _d('J', 36),
+      _d('K', 37),
+      _d('L', 38),
+      _d(';', 39),
       _d("'", 40),
       _d('Enter', 28, 2.25),
       _d('Home', 102),
@@ -91,7 +119,7 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
       _d('Alt', 56, 1.25),
       _d('Space', 57, 5.5),
       _d('Alt', 100, 1.25),
-      _d('Win', 126, 1.25),
+      _d('RClick', null, 1.25),
       _d('Ctrl', 97, 1.25),
       _d('\u2190', 105), // Left
       _d('\u2193', 108), // Down
@@ -160,45 +188,160 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
     widget.engine.key(code, false);
   }
 
-  Widget _panel(Widget child) => Padding(
-        padding: const EdgeInsets.all(2),
-        child: child,
-      );
+  Widget _panel(Widget child) =>
+      Padding(padding: const EdgeInsets.all(2), child: child);
 
   Widget _row(List<KDef> keys) => Row(
-        children: [
-          for (final k in keys)
-            Expanded(
-              flex: (k.flex * 100).round(),
-              child: _panel(_Key(
-                k,
-                _down,
-                _up,
-                onSwitch: widget.onSwitch,
-                active: (k.code == _capsCode && _capsLock) ||
-                    (k.code == _numCode && _numLock),
-                physicalPressed:
-                    k.code != null && _physical.contains(k.code),
-              )),
+    children: [
+      for (final k in keys)
+        Expanded(
+          flex: (k.flex * 100).round(),
+          child: _panel(
+            _Key(
+              k,
+              _down,
+              _up,
+              onSwitch: widget.onSwitch,
+              onRightClick: () => widget.engine.clickTap(3),
+              active:
+                  (k.code == _capsCode && _capsLock) ||
+                  (k.code == _numCode && _numLock),
+              physicalPressed: k.code != null && _physical.contains(k.code),
             ),
-        ],
-      );
+          ),
+        ),
+    ],
+  );
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        for (final r in _rows) Expanded(child: _row(r)),
-      ],
+    return Column(children: [for (final r in _rows) Expanded(child: _row(r))]);
+  }
+}
+
+/// Four-pane Windows logo drawn as vectors, so it renders even when the
+/// device font has no brand glyphs.
+class WindowsLogo extends StatelessWidget {
+  const WindowsLogo({super.key, this.size = 15, required this.color});
+
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size.square(size),
+      painter: _WindowsLogoPainter(color),
     );
   }
+}
+
+class _WindowsLogoPainter extends CustomPainter {
+  const _WindowsLogoPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gap = size.width * 0.14;
+    final cell = (size.width - gap) / 2;
+    final radius = Radius.circular(size.width * 0.04);
+    final paint = Paint()..color = color;
+    for (final dx in [0.0, cell + gap]) {
+      for (final dy in [0.0, cell + gap]) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(Rect.fromLTWH(dx, dy, cell, cell), radius),
+          paint,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WindowsLogoPainter old) => old.color != color;
+}
+
+/// A context-menu box with three lines plus a pointer arrow at the lower
+/// right, used for the right-click key.
+class RightClickIcon extends StatelessWidget {
+  const RightClickIcon({super.key, this.size = 18, required this.color});
+
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: 'Right click',
+      child: CustomPaint(
+        size: Size.square(size),
+        painter: _RightClickIconPainter(color),
+      ),
+    );
+  }
+}
+
+class _RightClickIconPainter extends CustomPainter {
+  const _RightClickIconPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final stroke = w * 0.085;
+    final line = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final box = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.02, h * 0.04, w * 0.68, h * 0.68),
+      Radius.circular(w * 0.06),
+    );
+    canvas.drawRRect(box, line);
+
+    final lineWidth = stroke * 0.9;
+    for (final y in const [0.22, 0.38, 0.54]) {
+      canvas.drawLine(
+        Offset(w * 0.14, h * y),
+        Offset(w * 0.58, h * y),
+        Paint()
+          ..color = color
+          ..strokeWidth = lineWidth
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    // Pointer arrow, tip near the box's lower-right corner and tail pointing
+    // down-right, so it reads as "right click this menu".
+    final tip = Offset(w * 0.72, h * 0.60);
+    final s = w * 0.30;
+    final arrow = Path()
+      ..moveTo(tip.dx, tip.dy)
+      ..lineTo(tip.dx + s * 0.00, tip.dy + s * 0.875)
+      ..lineTo(tip.dx + s * 0.25, tip.dy + s * 0.625)
+      ..lineTo(tip.dx + s * 0.4375, tip.dy + s)
+      ..lineTo(tip.dx + s * 0.5625, tip.dy + s * 0.9375)
+      ..lineTo(tip.dx + s * 0.375, tip.dy + s * 0.5625)
+      ..lineTo(tip.dx + s * 0.6875, tip.dy + s * 0.5625)
+      ..close();
+    canvas.drawPath(arrow, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(covariant _RightClickIconPainter old) =>
+      old.color != color;
 }
 
 enum _KeyCategory { normal, modifier, accent }
 
 _KeyCategory _getCategory(KDef def) {
   if (def.code == null) {
-    return _KeyCategory.accent;
+    return def.label == 'RClick' ? _KeyCategory.modifier : _KeyCategory.accent;
   }
   final l = def.label;
   // Function keys F1-F12 only (not the letter 'F')
@@ -226,13 +369,21 @@ _KeyCategory _getCategory(KDef def) {
 }
 
 class _Key extends StatefulWidget {
-  const _Key(this.def, this.onDown, this.onUp,
-      {this.onSwitch, this.active = false, this.physicalPressed = false});
+  const _Key(
+    this.def,
+    this.onDown,
+    this.onUp, {
+    this.onSwitch,
+    this.onRightClick,
+    this.active = false,
+    this.physicalPressed = false,
+  });
 
   final KDef def;
   final void Function(int code) onDown;
   final void Function(int code) onUp;
   final VoidCallback? onSwitch;
+  final VoidCallback? onRightClick;
 
   /// True for a lock key (Caps/NumLk) whose lock is currently on.
   final bool active;
@@ -253,7 +404,7 @@ class _KeyState extends State<_Key> {
     setState(() {});
     final code = widget.def.code;
     if (code != null) widget.onUp(code);
-  } 
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -291,7 +442,9 @@ class _KeyState extends State<_Key> {
         _pressed = true;
         setState(() {});
         final code = widget.def.code;
-        if (code == null) {
+        if (widget.def.label == 'RClick') {
+          widget.onRightClick?.call();
+        } else if (code == null) {
           widget.onSwitch?.call();
         } else {
           widget.onDown(code);
@@ -322,38 +475,52 @@ class _KeyState extends State<_Key> {
                   ),
                 ]
               : lit
-                  ? [
-                      BoxShadow(
-                        color: cs.primary.withValues(alpha: 0.45),
-                        blurRadius: 7,
-                      ),
-                    ]
-                  : [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.38),
-                        offset: const Offset(0, 1.8),
-                        blurRadius: 1.5,
-                      ),
-                    ],
+              ? [
+                  BoxShadow(
+                    color: cs.primary.withValues(alpha: 0.45),
+                    blurRadius: 7,
+                  ),
+                ]
+              : [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.38),
+                    offset: const Offset(0, 1.8),
+                    blurRadius: 1.5,
+                  ),
+                ],
         ),
         child: Center(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 2),
             child: FittedBox(
               fit: BoxFit.scaleDown,
-              child: Text(
-                widget.def.label,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: cat == _KeyCategory.accent
-                      ? FontWeight.w700
-                      : FontWeight.w500,
-                  color: pressed
-                      ? textColor
-                      : (lit ? cs.onPrimary : textColor),
-                  letterSpacing: 0.2,
-                ),
-              ),
+              child: widget.def.label == 'Win'
+                  ? WindowsLogo(
+                      size: 15,
+                      color: pressed
+                          ? textColor
+                          : (lit ? cs.onPrimary : textColor),
+                    )
+                  : widget.def.label == 'RClick'
+                  ? RightClickIcon(
+                      size: 18,
+                      color: pressed
+                          ? textColor
+                          : (lit ? cs.onPrimary : textColor),
+                    )
+                  : Text(
+                      widget.def.label,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: cat == _KeyCategory.accent
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: pressed
+                            ? textColor
+                            : (lit ? cs.onPrimary : textColor),
+                        letterSpacing: 0.2,
+                      ),
+                    ),
             ),
           ),
         ),

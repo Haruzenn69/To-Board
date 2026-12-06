@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:touchpad/src/physical_pointer_overlay.dart';
 import 'package:touchpad/src/touchpad_engine.dart';
 import 'package:touchpad/src/touchpad_settings.dart';
 import 'package:touchpad/src/touchpad_surface.dart';
@@ -75,10 +76,13 @@ void main() {
     await t.pumpWidget(MaterialApp(
         home: Scaffold(body: TouchpadSurface(engine: e))));
 
+    expect(find.byType(PhysicalPointerOverlay), findsOneWidget);
+
     e.padController.add(const PhysicalTouchEvent(0, true, 0.2, 0.3));
     e.padController.add(const PhysicalTouchEvent(1, true, 0.4, 0.5));
     await t.pump();
     expect(find.text('fisik 2 jari'), findsOneWidget);
+    expect(find.byType(PhysicalPointerOverlay), findsNothing);
 
     e.padController.add(const PhysicalTouchEvent(2, true, 0.6, 0.7));
     await t.pump();
@@ -95,6 +99,7 @@ void main() {
     }
     await t.pump(const Duration(milliseconds: 1000));
     expect(find.text('fisik PALM'), findsNothing);
+    expect(find.byType(PhysicalPointerOverlay), findsOneWidget);
   });
 
   testWidgets('single quick tap sends left click', (t) async {

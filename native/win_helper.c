@@ -221,7 +221,6 @@ static HANDLE g_pad_ignored = NULL;
 static ULONG g_pad_xmin = 0, g_pad_xmax = 1;
 static ULONG g_pad_ymin = 0, g_pad_ymax = 1;
 static int g_pad_ready = 0;
-static int g_pad_dbg = 0;
 static int g_pad_last_valid[16];
 static int g_pad_last_tip[16];
 static int g_pad_last_x[16];
@@ -231,7 +230,6 @@ static HWND g_pad_hwnd = NULL;
 static void
 pad_reset(void)
 {
-    g_pad_dbg = 0;
     memset(g_pad_last_valid, 0, sizeof g_pad_last_valid);
 }
 
@@ -394,15 +392,6 @@ pad_report(RAWINPUT *raw)
 
     int nx = pad_clamp1000((long)x, g_pad_xmin, g_pad_xmax);
     int ny = pad_clamp1000((long)y, g_pad_ymin, g_pad_ymax);
-    ULONG count = 0;
-    HidP_GetUsageValue(HidP_Input, 0x0D, 0, 0x54, &count, g_pad_pp, rep, len);
-    if (g_pad_dbg < 120) {
-        fprintf(stderr,
-                "[pad] id=%lu tip=%d x=%lu y=%lu -> %d,%d count=%lu len=%lu\n",
-                (unsigned long)id, tip, (unsigned long)x, (unsigned long)y, nx,
-                ny, (unsigned long)count, (unsigned long)len);
-        g_pad_dbg++;
-    }
     if (g_pad_last_valid[id] && g_pad_last_tip[id] == tip &&
         g_pad_last_x[id] == nx && g_pad_last_y[id] == ny)
         return;
