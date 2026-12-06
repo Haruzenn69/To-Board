@@ -668,6 +668,81 @@ dlog(const char *fmt, ...)
     va_end(ap);
 }
 
+/* Keep `adb reverse tcp:<port> tcp:<port>` applied while the service runs so
+ * USB clients can connect without the user running adb manually. Best-effort:
+ * if adb is missing or no device is attached we retry quietly and log only
+ * when the state changes. A reverse mapping is lost on unplug/reconnect, so
+ * re-applying it periodically makes the service self-healing. */
+static DWORD WINAPI
+adb_reverse_thread(LPVOID param)
+{
+    int port = (int)(INT_PTR)param;
+    int last_ok = -1;
+    while (!g_exit) {
+        char cmd[96];
+        snprintf(cmd, sizeof cmd, "adb reverse tcp:%d tcp:%d", port, port);
+
+        SECURITY_ATTRIBUTES sa;
+        ZeroMemory(&sa, sizeof sa);
+        sa.nLength = sizeof sa;
+        sa.bInheritHandle = TRUE;
+        HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, NULL);
+
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof si);
+        ZeroMemory(&pi, sizeof pi);
+        si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        if (nul != INVALID_HANDLE_VALUE) {
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdInput = si.hStdOutput = si.hStdError = nul;
+        }
+
+        BOOL started = CreateProcessA(NULL, cmd, NULL, NULL,
+                                      nul != INVALID_HANDLE_VALUE,
+                                      CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+        int ok = 0;
+        if (started) {
+            DWORD waited = WaitForSingleObject(pi.hProcess, 15000);
+            DWORD code = 1;
+            if (waited == WAIT_OBJECT_0)
+                GetExitCodeProcess(pi.hProcess, &code);
+            else
+                TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            ok = (waited == WAIT_OBJECT_0 && code == 0);
+        }
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+
+        if (ok != last_ok) {
+            if (ok)
+                dlog("adb reverse active on tcp:%d (USB ready)", port);
+            else
+                dlog("adb reverse waiting (connect USB / install adb)");
+            last_ok = ok;
+        }
+
+        for (int i = 0; i < 50 && !g_exit; i++)
+            Sleep(100);
+    }
+    return 0;
+}
+
+static void
+adb_reverse_start(int port)
+{
+    HANDLE h = CreateThread(NULL, 0, adb_reverse_thread,
+                            (LPVOID)(INT_PTR)port, 0, NULL);
+    if (h != NULL)
+        CloseHandle(h);
+}
+
 /* Tell the app about the desktop's lock LEDs so it can highlight Caps/NumLk
  * even when the physical keyboard toggled them. Only changes are sent; the
  * caller resets the cache before a new session to force the initial state. */
@@ -1792,6 +1867,10 @@ main(int argc, char **argv)
         if (listen_sock == INVALID_SOCKET)
             return 2;
         g_listen_sock = listen_sock;
+
+        /* Make USB work out of the box: keep adb reverse applied even when the
+         * phone is plugged in after the service started. */
+        adb_reverse_start(pnum);
     }
 
     /* Prefer the native Windows 11 precision touchpad; otherwise the app uses

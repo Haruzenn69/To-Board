@@ -44,9 +44,10 @@ aplikasi Flutter di HP dan daemon native kecil di laptop.
   dibaca lewat Raw Input sehingga jumlah jari dan posisinya tampil sebagai
   badge **“fisik …”**. Touchpad sintetis milik daemon sengaja diabaikan agar
   trail app tidak tercermin dobel.
-- **🔌 Jalan lewat USB dan Wi-Fi.** USB cuma butuh `adb reverse` (tanpa IP,
-  tanpa port forwarding di router). Wi-Fi/hotspot jalan lewat TCP biasa dengan
-  pencarian laptop otomatis di LAN.
+- **🔌 Jalan lewat USB dan Wi-Fi.** Daemon otomatis menjaga `adb reverse` selama
+  service jalan, jadi USB cukup colok dan langsung konek (tanpa IP, tanpa port
+  forwarding di router). Wi-Fi/hotspot jalan lewat TCP biasa dengan pencarian
+  laptop otomatis di LAN.
 - **🧭 Kontrol lewat tray Windows.** Daemon berjalan tersembunyi dan punya ikon
   di notification area (hidden icons). Klik kanan untuk **Show/Hide console**,
   **Restart service** (memulihkan koneksi tanpa cabut USB/ganti Wi-Fi), atau
@@ -146,6 +147,12 @@ Firewall, opsional mendaftarkannya auto-start saat login, lalu menjalankannya
 di `0.0.0.0:4321`. Daemon berjalan tersembunyi di background tanpa jendela
 konsol; auto-start memakai launcher `.vbs` di folder Startup.
 
+> **USB otomatis.** Selama service jalan, daemon menerapkan dan menjaga
+> `adb reverse tcp:4321 tcp:4321` sendiri setiap beberapa detik, jadi HP yang
+> dicolok belakangan atau reconnect langsung bisa dipakai tanpa menjalankan
+> `adb reverse` manual. Syaratnya `adb` ada di PATH dan USB debugging aktif.
+> `native\adb-reverse.bat` tetap tersedia sebagai fallback manual.
+
 Setelah berjalan, cari ikon **To Board** di notification area (klik panah
 `^` untuk hidden icons). Klik kanan untuk menu:
 
@@ -177,7 +184,14 @@ sudo ufw allow 4321/tcp     # sekali, untuk mode Wi-Fi/hotspot
 ```
 
 > Untuk **USB saja**, bind ke loopback default, bukan `0.0.0.0`:
-> `touchpad-helper --listen 4321`.
+> `touchpad-helper --listen 4321`. Daemon menjalankan `adb reverse` otomatis;
+> fallback manualnya:
+>
+> ```bat
+> adb reverse tcp:4321 tcp:4321
+> ```
+>
+> atau jalankan `native\adb-reverse.bat`.
 
 ### 3️⃣ Build dan pasang aplikasi HP
 

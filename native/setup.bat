@@ -38,7 +38,7 @@ echo Using daemon: %EXE%
 echo.
 
 rem ---- firewall rule (elevated, once) ------------------------------------
-echo [1/3] Firewall...
+echo [1/4] Firewall...
 netsh advfirewall firewall show rule name="Touchpad-4321" >nul 2>&1
 if errorlevel 1 goto :addrule
 echo       Rule Touchpad-4321 already exists.
@@ -52,8 +52,25 @@ if errorlevel 1 echo       WARNING: rule not created. Run this script as Adminis
 :afterfire
 echo.
 
+rem ---- USB forwarding (best effort) ---------------------------------------
+echo [2/4] USB forwarding (adb reverse)...
+where adb >nul 2>&1
+if errorlevel 1 (
+    echo       adb not found in PATH - skipped ^(LAN/Wi-Fi mode still works^).
+    goto :afterusb
+)
+adb reverse tcp:4321 tcp:4321 >nul 2>&1
+if errorlevel 1 (
+    echo       No USB device / debugging not authorized - daemon will retry.
+    echo       Connect the phone; no manual adb command needed.
+) else (
+    echo       Active: phone 127.0.0.1:4321 -^> this PC 127.0.0.1:4321.
+)
+:afterusb
+echo.
+
 rem ---- optional startup registration -------------------------------------
-echo [2/3] Auto-start on login?
+echo [3/4] Auto-start on login?
 set /P ADD=[Y/N]? 
 if /I "%ADD%"=="Y" goto :addstartup
 echo       Skipped.
@@ -70,7 +87,7 @@ echo       Added touchpad-daemon.vbs to your Startup folder (hidden, no console)
 echo.
 
 rem ---- start it now ------------------------------------------------------
-echo [3/3] Starting daemon...
+echo [4/4] Starting daemon...
 netstat -ano | findstr ":4321" | findstr "LISTENING" >nul 2>&1
 if errorlevel 1 goto :launch
 echo       Port 4321 already in use - daemon may already be running.
