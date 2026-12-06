@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'touchpad_engine.dart';
@@ -13,7 +14,7 @@ class KeyboardSurface extends StatefulWidget {
   final TouchpadEngine engine;
 
   /// Reserved for a special switch key. The top bar already has a
-  /// touchpad/keyboard toggle, and the former Swch key is now NumLk.
+  /// touchpad/keyboard toggle, and the former Swch key is now Num.
   final VoidCallback? onSwitch;
 
   @override
@@ -45,6 +46,49 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
 
   static const int _capsCode = 58; // KEY_CAPSLOCK
   static const int _numCode = 69; // KEY_NUMLOCK
+  static const int _leftShiftCode = 42;
+  static const int _rightShiftCode = 54;
+
+  static const Map<String, String> _shiftedLabels = {
+    '`': '~',
+    '1': '!',
+    '2': '@',
+    '3': '#',
+    '4': r'$',
+    '5': '%',
+    '6': '^',
+    '7': '&',
+    '8': '*',
+    '9': '(',
+    '0': ')',
+    '-': '_',
+    '=': '+',
+    '[': '{',
+    ']': '}',
+    '\\': '|',
+    ';': ':',
+    "'": '"',
+    ',': '<',
+    '.': '>',
+    '/': '?',
+  };
+
+  bool get _shiftHeld =>
+      _held.contains(_leftShiftCode) ||
+      _held.contains(_rightShiftCode) ||
+      _physical.contains(_leftShiftCode) ||
+      _physical.contains(_rightShiftCode);
+
+  String _displayLabel(KDef def) {
+    final label = def.label;
+    if (label.length == 1 &&
+        label.codeUnitAt(0) >= 0x41 &&
+        label.codeUnitAt(0) <= 0x5A) {
+      return _shiftHeld ^ _capsLock ? label : label.toLowerCase();
+    }
+    if (_shiftHeld) return _shiftedLabels[label] ?? label;
+    return label;
+  }
 
   static final List<List<KDef>> _rows = [
     [
@@ -62,14 +106,24 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
       _d('F11', 87),
       _d('F12', 88),
       _d('PrtSc', 99),
-      _d('NumLk', 69),
+      _d('Num', 69),
       _d('Del', 111),
     ],
     [
-      _d('`', 41), _d('1', 2), _d('2', 3), _d('3', 4), _d('4', 5),
-      _d('5', 6), _d('6', 7), _d('7', 8), _d('8', 9), _d('9', 10),
-      _d('0', 11), _d('-', 12), _d('=', 13),
-      _d('\u232B', 14, 2.0), // Backspace
+      _d('`', 41),
+      _d('1', 2),
+      _d('2', 3),
+      _d('3', 4),
+      _d('4', 5),
+      _d('5', 6),
+      _d('6', 7),
+      _d('7', 8),
+      _d('8', 9),
+      _d('9', 10),
+      _d('0', 11),
+      _d('-', 12),
+      _d('=', 13),
+      _d('Backspace', 14, 2.0),
       _d('PgUp', 104),
     ],
     [
@@ -179,12 +233,17 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
       // Optimistic local state; the daemon's next `locks` line is the source
       // of truth and also catches physical-keyboard changes.
       widget.engine.noteLocks(capsLock: _capsLock, numLock: _numLock);
+    } else if (code == _leftShiftCode || code == _rightShiftCode) {
+      setState(() {});
     }
     widget.engine.key(code, true);
   }
 
   void _up(int code) {
     _held.remove(code);
+    if (code == _leftShiftCode || code == _rightShiftCode) {
+      setState(() {});
+    }
     widget.engine.key(code, false);
   }
 
@@ -201,6 +260,7 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
               k,
               _down,
               _up,
+              label: _displayLabel(k),
               onSwitch: widget.onSwitch,
               onRightClick: () => widget.engine.clickTap(3),
               active:
@@ -337,6 +397,51 @@ class _RightClickIconPainter extends CustomPainter {
       old.color != color;
 }
 
+enum KeyGlyphKind { tab, shift, enter, backspace, arrow }
+
+/// Vector key faces loaded from SVG assets. Filled glyphs are tinted with the
+/// key's foreground color; Shift stays an outline.
+class KeyGlyph extends StatelessWidget {
+  const KeyGlyph({
+    super.key,
+    required this.kind,
+    required this.color,
+    required this.label,
+    this.size = 18,
+    this.quarterTurns = 0,
+  });
+
+  final KeyGlyphKind kind;
+  final Color color;
+  final String label;
+  final double size;
+  final int quarterTurns;
+
+  String get _asset => switch (kind) {
+    KeyGlyphKind.tab => 'tab',
+    KeyGlyphKind.shift => 'shift',
+    KeyGlyphKind.enter => 'enter',
+    KeyGlyphKind.backspace => 'backspace',
+    KeyGlyphKind.arrow => 'arrow',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = SvgPicture.asset(
+      'assets/keyboard_icons/$_asset.svg',
+      width: size,
+      height: size,
+      colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
+    );
+    return Semantics(
+      label: label,
+      child: quarterTurns == 0
+          ? icon
+          : RotatedBox(quarterTurns: quarterTurns, child: icon),
+    );
+  }
+}
+
 enum _KeyCategory { normal, modifier, accent }
 
 _KeyCategory _getCategory(KDef def) {
@@ -353,7 +458,8 @@ _KeyCategory _getCategory(KDef def) {
       l == 'Del' ||
       l == 'Tab' ||
       l == 'Caps' ||
-      l == 'NumLk' ||
+      l == 'Num' ||
+      l == 'Enter' ||
       l == '\u21E7' ||
       l == 'Ctrl' ||
       l == 'Win' ||
@@ -362,7 +468,7 @@ _KeyCategory _getCategory(KDef def) {
       l == 'PgDn' ||
       l == 'Home' ||
       l == 'End' ||
-      l == '\u232B') {
+      l == 'Backspace') {
     return _KeyCategory.modifier;
   }
   return _KeyCategory.normal;
@@ -373,6 +479,7 @@ class _Key extends StatefulWidget {
     this.def,
     this.onDown,
     this.onUp, {
+    required this.label,
     this.onSwitch,
     this.onRightClick,
     this.active = false,
@@ -380,12 +487,15 @@ class _Key extends StatefulWidget {
   });
 
   final KDef def;
+
+  /// The label to paint, already resolved for Shift/Caps Lock.
+  final String label;
   final void Function(int code) onDown;
   final void Function(int code) onUp;
   final VoidCallback? onSwitch;
   final VoidCallback? onRightClick;
 
-  /// True for a lock key (Caps/NumLk) whose lock is currently on.
+  /// True for a lock key (Caps/Num) whose lock is currently on.
   final bool active;
 
   /// True while the matching physical desktop key is held down.
@@ -404,6 +514,74 @@ class _KeyState extends State<_Key> {
     setState(() {});
     final code = widget.def.code;
     if (code != null) widget.onUp(code);
+  }
+
+  Widget _face(Color color, _KeyCategory cat) {
+    switch (widget.def.label) {
+      case 'Win':
+        return WindowsLogo(size: 15, color: color);
+      case 'RClick':
+        return RightClickIcon(size: 18, color: color);
+      case 'Tab':
+        return KeyGlyph(kind: KeyGlyphKind.tab, color: color, label: 'Tab');
+      case 'Enter':
+        return KeyGlyph(kind: KeyGlyphKind.enter, color: color, label: 'Enter');
+      case 'Backspace':
+        return KeyGlyph(
+          kind: KeyGlyphKind.backspace,
+          color: color,
+          label: 'Backspace',
+        );
+      case '\u21E7':
+        return KeyGlyph(
+          kind: KeyGlyphKind.shift,
+          color: color,
+          label: 'Shift',
+          size: 14,
+        );
+      case '\u2190':
+        return KeyGlyph(
+          kind: KeyGlyphKind.arrow,
+          color: color,
+          label: 'Left arrow',
+          size: 10,
+          quarterTurns: 3,
+        );
+      case '\u2191':
+        return KeyGlyph(
+          kind: KeyGlyphKind.arrow,
+          color: color,
+          label: 'Up arrow',
+          size: 10,
+        );
+      case '\u2193':
+        return KeyGlyph(
+          kind: KeyGlyphKind.arrow,
+          color: color,
+          label: 'Down arrow',
+          size: 10,
+          quarterTurns: 2,
+        );
+      case '\u2192':
+        return KeyGlyph(
+          kind: KeyGlyphKind.arrow,
+          color: color,
+          label: 'Right arrow',
+          size: 10,
+          quarterTurns: 1,
+        );
+    }
+    return Text(
+      widget.label,
+      style: TextStyle(
+        fontSize: 14,
+        fontWeight: cat == _KeyCategory.accent
+            ? FontWeight.w700
+            : FontWeight.w500,
+        color: color,
+        letterSpacing: 0.2,
+      ),
+    );
   }
 
   @override
@@ -494,33 +672,10 @@ class _KeyState extends State<_Key> {
             padding: const EdgeInsets.symmetric(horizontal: 2),
             child: FittedBox(
               fit: BoxFit.scaleDown,
-              child: widget.def.label == 'Win'
-                  ? WindowsLogo(
-                      size: 15,
-                      color: pressed
-                          ? textColor
-                          : (lit ? cs.onPrimary : textColor),
-                    )
-                  : widget.def.label == 'RClick'
-                  ? RightClickIcon(
-                      size: 18,
-                      color: pressed
-                          ? textColor
-                          : (lit ? cs.onPrimary : textColor),
-                    )
-                  : Text(
-                      widget.def.label,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: cat == _KeyCategory.accent
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: pressed
-                            ? textColor
-                            : (lit ? cs.onPrimary : textColor),
-                        letterSpacing: 0.2,
-                      ),
-                    ),
+              child: _face(
+                pressed ? textColor : (lit ? cs.onPrimary : textColor),
+                cat,
+              ),
             ),
           ),
         ),

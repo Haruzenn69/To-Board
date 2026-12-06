@@ -21,6 +21,23 @@ class _FakeEngine extends TouchpadEngine {
 }
 
 void main() {
+  Finder glyph(KeyGlyphKind kind) =>
+      find.byWidgetPredicate((w) => w is KeyGlyph && w.kind == kind);
+
+  Finder arrow(int quarterTurns) => find.byWidgetPredicate(
+    (w) =>
+        w is KeyGlyph &&
+        w.kind == KeyGlyphKind.arrow &&
+        w.quarterTurns == quarterTurns,
+  );
+
+  Color? faceOf(WidgetTester t, Finder finder) {
+    final box = t.widget<AnimatedContainer>(
+      find.ancestor(of: finder, matching: find.byType(AnimatedContainer)).first,
+    );
+    return (box.decoration! as BoxDecoration).color;
+  }
+
   Future<void> down(WidgetTester t, int id, Offset pos) async {
     t.binding.handlePointerEvent(PointerDownEvent(pointer: id, position: pos));
   }
@@ -83,6 +100,44 @@ void main() {
     await up(t, 1, t.getCenter(rc));
   });
 
+  testWidgets('special keys use SVG glyphs and keep their codes', (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: KeyboardSurface(engine: e)),
+      ),
+    );
+    await t.pumpAndSettle();
+    e.sent.clear();
+
+    expect(glyph(KeyGlyphKind.tab), findsOneWidget);
+    expect(glyph(KeyGlyphKind.shift), findsNWidgets(2));
+    expect(glyph(KeyGlyphKind.enter), findsOneWidget);
+    expect(glyph(KeyGlyphKind.backspace), findsOneWidget);
+    expect(arrow(0), findsOneWidget); // up
+    expect(arrow(1), findsOneWidget); // right
+    expect(arrow(2), findsOneWidget); // down
+    expect(arrow(3), findsOneWidget); // left
+
+    for (final (finder, code) in <(Finder, int)>[
+      (glyph(KeyGlyphKind.tab), 15),
+      (glyph(KeyGlyphKind.enter), 28),
+      (glyph(KeyGlyphKind.backspace), 14),
+      (glyph(KeyGlyphKind.shift).first, 42),
+      (arrow(0), 103),
+      (arrow(1), 106),
+      (arrow(2), 108),
+      (arrow(3), 105),
+    ]) {
+      e.sent.clear();
+      await down(t, 1, t.getCenter(finder));
+      await up(t, 1, t.getCenter(finder));
+      await t.pump();
+      expect(e.sent, contains('k $code 1'));
+      expect(e.sent, contains('k $code 0'));
+    }
+  });
+
   testWidgets('pressing a key sends down then up', (t) async {
     final e = _FakeEngine();
     await t.pumpWidget(
@@ -92,7 +147,7 @@ void main() {
     );
     e.sent.clear();
 
-    final a = find.text('A');
+    final a = find.text('a');
     expect(a, findsOneWidget);
     await down(t, 1, t.getCenter(a));
     await up(t, 1, t.getCenter(a));
@@ -131,7 +186,7 @@ void main() {
     );
     e.sent.clear();
 
-    final upKey = find.text('\u2191');
+    final upKey = arrow(0);
     expect(upKey, findsOneWidget);
     await down(t, 1, t.getCenter(upKey));
     await cancel(t, 1, t.getCenter(upKey));
@@ -169,7 +224,7 @@ void main() {
     }
   });
 
-  testWidgets('F11/F12 use real evdev codes and Enter keeps normal color', (
+  testWidgets('F11/F12 use real evdev codes and Enter matches Backspace', (
     t,
   ) async {
     final e = _FakeEngine();
@@ -179,18 +234,6 @@ void main() {
       ),
     );
     e.sent.clear();
-
-    Color? face(String label) {
-      final box = t.widget<AnimatedContainer>(
-        find
-            .ancestor(
-              of: find.text(label),
-              matching: find.byType(AnimatedContainer),
-            )
-            .first,
-      );
-      return (box.decoration! as BoxDecoration).color;
-    }
 
     Future<void> tap(String label) async {
       final f = find.text(label);
@@ -206,8 +249,11 @@ void main() {
     await tap('F12');
     expect(e.sent, containsAllInOrder(<String>['k 88 1', 'k 88 0']));
 
-    // Enter must look like a regular key now, not the old accent color.
-    expect(face('Enter'), face('A'));
+    // Enter must use the same modifier color as Backspace.
+    expect(
+      faceOf(t, glyph(KeyGlyphKind.enter)),
+      faceOf(t, glyph(KeyGlyphKind.backspace)),
+    );
   });
 
   testWidgets('physical desktop keys highlight the matching on-screen key', (
@@ -233,23 +279,81 @@ void main() {
       return (box.decoration! as BoxDecoration).color;
     }
 
-    final normal = face('A');
+    final normal = face('a');
 
     e.emitPhysical(30, true);
     await t.pumpAndSettle();
-    expect(face('A'), isNot(normal));
+    expect(face('a'), isNot(normal));
 
     e.emitPhysical(30, false);
     await t.pumpAndSettle();
-    expect(face('A'), normal);
+    expect(face('a'), normal);
 
     // A session reset clears any stale highlight.
     e.emitPhysical(30, true);
     await t.pumpAndSettle();
-    expect(face('A'), isNot(normal));
+    expect(face('a'), isNot(normal));
     e.emitPhysical(-1, false);
     await t.pumpAndSettle();
-    expect(face('A'), normal);
+    expect(face('a'), normal);
+  });
+
+  testWidgets('labels follow Shift and Caps Lock', (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: KeyboardSurface(engine: e)),
+      ),
+    );
+    e.sent.clear();
+
+    expect(find.text('a'), findsOneWidget);
+    expect(find.text('A'), findsNothing);
+    expect(find.text('1'), findsOneWidget);
+    expect(find.text('!'), findsNothing);
+
+    final shift = glyph(KeyGlyphKind.shift).first;
+    await down(t, 1, t.getCenter(shift));
+    await t.pump();
+    expect(find.text('A'), findsOneWidget);
+    expect(find.text('a'), findsNothing);
+    expect(find.text('!'), findsOneWidget);
+    expect(find.text('1'), findsNothing);
+
+    await up(t, 1, t.getCenter(shift));
+    await t.pump();
+    expect(find.text('a'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget);
+
+    // A physical Shift also updates the on-screen labels.
+    e.emitPhysical(42, true);
+    await t.pumpAndSettle();
+    expect(find.text('A'), findsOneWidget);
+    e.emitPhysical(42, false);
+    await t.pumpAndSettle();
+    expect(find.text('a'), findsOneWidget);
+
+    // Caps Lock changes letters only, not the number row.
+    final caps = find.text('Caps');
+    await down(t, 2, t.getCenter(caps));
+    await up(t, 2, t.getCenter(caps));
+    await t.pumpAndSettle();
+    expect(find.text('A'), findsOneWidget);
+    expect(find.text('a'), findsNothing);
+    expect(find.text('1'), findsOneWidget);
+
+    // Shift while Caps is on restores lowercase, like a real keyboard.
+    await down(t, 3, t.getCenter(shift));
+    await t.pump();
+    expect(find.text('a'), findsOneWidget);
+    await up(t, 3, t.getCenter(shift));
+    await t.pump();
+
+    // Turn Caps off again.
+    await down(t, 4, t.getCenter(caps));
+    await up(t, 4, t.getCenter(caps));
+    await t.pumpAndSettle();
+    expect(find.text('a'), findsOneWidget);
   });
 
   testWidgets('unmounting releases any held keys before kb 0', (t) async {
@@ -261,7 +365,7 @@ void main() {
     );
     e.sent.clear();
 
-    final shift = find.text('\u21E7');
+    final shift = glyph(KeyGlyphKind.shift);
     await down(t, 1, t.getCenter(shift.first));
     await t.pump();
     expect(e.sent, contains('k 42 1'));
@@ -271,7 +375,7 @@ void main() {
     expect(e.sent.last, 'kb 0');
   });
 
-  testWidgets('NumLk replaces Swch; Caps and NumLk highlight when locked', (
+  testWidgets('Num replaces Swch; Caps and Num highlight when locked', (
     t,
   ) async {
     final e = _FakeEngine();
@@ -302,7 +406,7 @@ void main() {
     }
 
     expect(find.text('Swch'), findsNothing);
-    expect(find.text('NumLk'), findsOneWidget);
+    expect(find.text('Num'), findsOneWidget);
 
     final capsOff = face('Caps');
     await tap('Caps');
@@ -311,11 +415,11 @@ void main() {
     await tap('Caps'); // leave it off
     expect(face('Caps'), capsOff);
 
-    final numOff = face('NumLk');
-    await tap('NumLk');
+    final numOff = face('Num');
+    await tap('Num');
     expect(e.sent, containsAllInOrder(<String>['k 69 1', 'k 69 0']));
-    expect(face('NumLk'), isNot(numOff));
-    await tap('NumLk'); // leave it off
-    expect(face('NumLk'), numOff);
+    expect(face('Num'), isNot(numOff));
+    await tap('Num'); // leave it off
+    expect(face('Num'), numOff);
   });
 }

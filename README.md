@@ -25,11 +25,11 @@ aplikasi Flutter di HP dan daemon native kecil di laptop.
 - **🧩 Satu codebase, tiga backend desktop.** Linux memakai libei (portal
   Wayland), lalu uinput, lalu XTest (X11). Windows 10 dan yang lebih lama
   jatuh ke event sintetis `SendInput`.
-- **⌨️ Keyboard bergaya laptop.** Esc, F1-F12, PrtSc, NumLk, Del, PgUp/PgDn,
+- **⌨️ Keyboard bergaya laptop.** Esc, F1-F12, PrtSc, Num, Del, PgUp/PgDn,
   Home/End, tombol panah, dua tombol Win, dan blok QWERTY lengkap. Tombol
-  **Caps** dan **NumLk** menyala saat lock-nya aktif, dan daemon Windows
+  **Caps** dan **Num** menyala saat lock-nya aktif, dan daemon Windows
   mengirim status lock asli supaya highlight ikut berubah walau kamu menekan
-  Caps/NumLk di keyboard fisik. Di Windows, tombol yang kamu tekan di keyboard
+  Caps/Num di keyboard fisik. Di Windows, tombol yang kamu tekan di keyboard
   fisik juga ikut ter-highlight di app (daemon memantau input dan mengirim
   `key <kode> <0\|1>`; event hasil injeksi app sendiri diabaikan agar tidak
   memantul). Di Linux keyboard memakai perangkat virtual terpisah supaya
