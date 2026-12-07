@@ -141,7 +141,11 @@ class _LocalProcessTransport implements InputTransport {
   Future<void> start() async {
     if (_running) return;
     _running = true;
-    await _run();
+    // The helper process lives until stop(), so run the loop in the
+    // background and let start() complete once it has been kicked off.
+    unawaited(_run().catchError((Object e) {
+      debugPrint('[helper] transport error: $e');
+    }));
   }
 
   @override
@@ -269,7 +273,7 @@ class _LocalProcessTransport implements InputTransport {
   @override
   void dispose() {
     _running = false;
-    _states.close();
+    if (!_states.isClosed) _states.close();
   }
 }
 
@@ -318,7 +322,11 @@ class _SocketTransport implements InputTransport {
   Future<void> start() async {
     if (_running) return;
     _running = true;
-    await _run();
+    // Reconnect/read loop runs for the lifetime of the transport; start()
+    // returns immediately instead of blocking until the link closes.
+    unawaited(_run().catchError((Object e) {
+      _emit(EnginePhase.lost, message: 'transport error');
+    }));
   }
 
   @override
@@ -435,7 +443,9 @@ class _SocketTransport implements InputTransport {
   @override
   void dispose() {
     _running = false;
-    _states.close();
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    if (!_states.isClosed) _states.close();
   }
 }
 
@@ -606,6 +616,8 @@ class TouchpadEngine {
     _sub = null;
     if (t != null) {
       await t.stop();
+      // Release the transport's stream; a restart builds a fresh transport.
+      t.dispose();
     }
     _phase = EnginePhase.starting;
     _rawTouchpad = false;

@@ -32,6 +32,14 @@ KDef _d(String label, int? code, [double flex = 1]) =>
 class _KeyboardSurfaceState extends State<KeyboardSurface> {
   final Set<int> _held = <int>{};
 
+  // Injected key-down events do not auto-repeat on every desktop (Windows
+  // SendInput fires once), so Backspace held down generates its own taps.
+  Timer? _repeatDelay;
+  Timer? _repeatTimer;
+  static const int _backspaceCode = 14;
+  static const Duration _repeatDelayMs = Duration(milliseconds: 400);
+  static const Duration _repeatInterval = Duration(milliseconds: 60);
+
   // Mirrors the desktop lock LEDs. The daemon reports them, so a lock toggled
   // on a physical keyboard highlights here too; the engine caches the last
   // value so it survives switching to the touchpad and back.
@@ -208,8 +216,28 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
     widget.engine.keyboardMode(true);
   }
 
+  void _stopRepeat() {
+    _repeatDelay?.cancel();
+    _repeatDelay = null;
+    _repeatTimer?.cancel();
+    _repeatTimer = null;
+  }
+
+  void _startRepeat() {
+    _stopRepeat();
+    _repeatDelay = Timer(_repeatDelayMs, () {
+      _repeatTimer = Timer.periodic(_repeatInterval, (_) {
+        // One press/release per tick, so each repetition deletes one
+        // character even if the desktop does not repeat injected keys.
+        widget.engine.key(_backspaceCode, true);
+        widget.engine.key(_backspaceCode, false);
+      });
+    });
+  }
+
   @override
   void dispose() {
+    _stopRepeat();
     _lockSub?.cancel();
     _physicalSub?.cancel();
     for (final code in _held) {
@@ -236,10 +264,19 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
     } else if (code == _leftShiftCode || code == _rightShiftCode) {
       setState(() {});
     }
-    widget.engine.key(code, true);
+    if (code == _backspaceCode) {
+      // Emit a full tap and release immediately; repeats are taps too, so the
+      // kernel autorepeat on Linux cannot double up on top of them.
+      widget.engine.key(code, true);
+      widget.engine.key(code, false);
+      _startRepeat();
+    } else {
+      widget.engine.key(code, true);
+    }
   }
 
   void _up(int code) {
+    if (code == _backspaceCode) _stopRepeat();
     _held.remove(code);
     if (code == _leftShiftCode || code == _rightShiftCode) {
       setState(() {});
@@ -275,7 +312,14 @@ class _KeyboardSurfaceState extends State<KeyboardSurface> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(children: [for (final r in _rows) Expanded(child: _row(r))]);
+    return Column(
+      children: [
+        // The function-key row (Esc..Del) is intentionally shorter: 3/4 the
+        // height of the other rows.
+        for (var i = 0; i < _rows.length; i++)
+          Expanded(flex: i == 0 ? 3 : 4, child: _row(_rows[i])),
+      ],
+    );
   }
 }
 

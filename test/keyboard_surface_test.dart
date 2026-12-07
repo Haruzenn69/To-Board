@@ -177,6 +177,36 @@ void main() {
     expect(e.sent, contains('k 57 0'));
   });
 
+  testWidgets('holding Backspace repeats deletions', (t) async {
+    final e = _FakeEngine();
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: KeyboardSurface(engine: e)),
+      ),
+    );
+    e.sent.clear();
+
+    final bs = glyph(KeyGlyphKind.backspace);
+    await down(t, 1, t.getCenter(bs));
+    await t.pump();
+    expect(e.sent.where((s) => s == 'k 14 1'), hasLength(1));
+
+    // Keep holding: repeats start after the delay.
+    await t.pump(const Duration(milliseconds: 400));
+    await t.pump(const Duration(milliseconds: 200));
+    expect(e.sent.where((s) => s == 'k 14 1').length, greaterThan(2));
+    expect(
+      e.sent.where((s) => s == 'k 14 0').length,
+      e.sent.where((s) => s == 'k 14 1').length,
+    );
+
+    await up(t, 1, t.getCenter(bs));
+    await t.pump();
+    final sent = e.sent.length;
+    await t.pump(const Duration(seconds: 1));
+    expect(e.sent.length, sent, reason: 'releasing must stop the repeat');
+  });
+
   testWidgets('pointer cancel releases the key', (t) async {
     final e = _FakeEngine();
     await t.pumpWidget(

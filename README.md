@@ -209,7 +209,7 @@ Buka **Settings** di aplikasi dan pilih mode koneksi:
 
 | Mode | Fungsinya | Persiapan |
 | --- | --- | --- |
-| **Kabel USB** | Aplikasi konek ke `127.0.0.1:4321` lewat `adb reverse` | Aktifkan USB debugging, colok kabel, jalankan script reverse |
+| **Kabel USB** | Aplikasi konek ke `127.0.0.1:4321` lewat `adb reverse` | Aktifkan USB debugging lalu colok kabel; reverse diurus daemon otomatis |
 | **Wi-Fi / LAN** | Aplikasi konek ke IP laptop di port 4321 | Jalankan daemon dengan `--host 0.0.0.0`, satu subnet, tap **Scan** atau ketik IP |
 
 Helper reverse USB (menjaga tunnel tetap hidup):
@@ -223,9 +223,12 @@ Halaman Settings aplikasi menampilkan perintah lengkap dan tombol copy:
 `adb reverse tcp:4321 tcp:4321`. IP laptop yang kosong otomatis fallback ke
 mode USB.
 
-> Catatan: daemon **tidak** menjalankan `adb reverse` - itu dijalankan di sisi
-> laptop oleh `adb-reverse.cmd`/`.sh` atau manual. Daemon hanya menerima baris
-> protokol di port 4321 lalu menyuntikkan input ke OS.
+> Catatan: daemon Windows **menjaga `adb reverse` sendiri** setiap beberapa
+> detik selama service jalan, jadi tidak perlu perintah manual. Script
+> `adb-reverse.cmd`/`.sh` tetap ada sebagai fallback, dan
+> `native\reset-usb.bat` memaksa reset penuh bila tunnel benar-benar macet
+> (script ini me-restart server adb, jadi sesi `flutter run`/Android Studio
+> lain ikut terputus).
 
 Di hotspot Android, HP biasanya `192.168.43.1` dan laptop mendapat alamat di
 `192.168.43.0/24`; fitur **Scan** otomatis memeriksa subnet privat.
@@ -315,6 +318,11 @@ fisik), `ptrbtn <btn> <0\|1>` (klik pointer fisik),
 > Catatan privasi: sinkronisasi tombol fisik membuat daemon membaca aktivitas
 > keyboard global di Windows. Daemon hanya mengirimnya saat app terhubung dan
 > mengabaikan event yang ia suntikkan sendiri.
+>
+> Catatan keamanan: protokol ini teks polos tanpa autentikasi, dan mode LAN
+> (`--host 0.0.0.0`) menerima koneksi dari perangkat mana pun di jaringan yang
+> sama. Pakai hanya di Wi-Fi/hotspot tepercaya; untuk USB saja, bind ke
+> loopback (`--listen 4321` tanpa `--host`).
 
 ## 📁 Struktur project
 
@@ -333,6 +341,7 @@ native/
   Makefile               Build Linux
   build_windows.bat      Build MinGW
   setup.bat              Firewall Windows, auto-start, launch
+  reset-usb.bat          Reset paksa: adb server + daemon + adb reverse
   adb-reverse.sh/.cmd    Jaga tunnel reverse USB tetap hidup
 test/                    Unit dan widget test
 ```
@@ -349,7 +358,7 @@ test/                    Unit dan widget test
 | Jendela konsol helper muncul sekilas | Normal saat dijalankan manual; `setup.bat`/launcher `.vbs` menjalankannya benar-benar hidden, dan helper menyembunyikan konsolnya sendiri bila tidak dipakai bersama terminal |
 | Aplikasi masih bilang "Connected" padahal koneksi putus | Sudah ada heartbeat: jika tidak ada balasan `pong` selama 8 detik, aplikasi menandai koneksi lost dan mencoba reconnect otomatis. Bisa juga tekan **Retry** atau **Restart service** dari tray |
 | Koneksi macet / perlu reset tanpa cabut kabel | Klik kanan ikon tray → **Restart service** (stop lalu start ulang) |
-| USB tiba-tiba tidak bisa connect | Daemon sekarang memakai TCP keepalive dan menerima client terbaru, jadi sesi USB yang mati tidak lagi memblokir koneksi berikutnya. Jika tunnel `adb reverse` sendiri yang hilang (cabut/colok kabel), jalankan ulang `native/adb-reverse.cmd`/`.sh` |
+| USB tiba-tiba tidak bisa connect | Daemon sekarang memakai TCP keepalive dan menerima client terbaru, jadi sesi USB yang mati tidak lagi memblokir koneksi berikutnya. Jika tunnel `adb reverse` sendiri yang hilang (cabut/colok kabel), jalankan ulang `native/adb-reverse.cmd`/`.sh`, atau `native\reset-usb.bat` bila masih macet (perhatian: me-restart adb server) |
 | Mode USB tidak bisa konek | Aktifkan USB debugging, jalankan `adb reverse tcp:4321 tcp:4321`, cek dengan `adb reverse --list` |
 | Mode Wi-Fi tidak bisa konek | Daemon dijalankan dengan `--host 0.0.0.0`, TCP 4321 diizinkan di firewall, HP dan laptop satu subnet |
 | Scan tidak menemukan apa pun | Ketik IP laptop manual; cek firewall dan pastikan daemon berjalan |
@@ -362,4 +371,4 @@ flutter test
 ```
 
 Test suite mencakup logika gestur touchpad, input keyboard, parsing protokol,
-settings, dan pencarian laptop di LAN.
+dan pencarian laptop di LAN.

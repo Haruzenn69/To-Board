@@ -305,7 +305,16 @@ class _SettingsPageState extends State<_SettingsPage> {
     Navigator.of(context).pop(_s.copyWith(serverHost: host));
   }
 
-  void _reset() => setState(() => _s = const TouchpadSettings());
+  void _reset() {
+    setState(() {
+      _s = const TouchpadSettings();
+      // Reset the Connection section too, otherwise a later Save would keep
+      // the previous LAN host even though every other setting went back to
+      // its default.
+      _mode = _ConnectionMode.usb;
+      _hostCtrl.clear();
+    });
+  }
 
   void _snack(String message) {
     ScaffoldMessenger.of(context).showSnackBar(

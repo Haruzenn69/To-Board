@@ -23,7 +23,7 @@ void main() {
         saw.complete(s);
       }
     }, onError: (_) {});
-    // Do not await start(): its socket loop only returns when the peer closes.
+    // start() returns once the background socket loop is kicked off.
     unawaited(e.start());
     return e;
   }
